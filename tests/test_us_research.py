@@ -77,6 +77,36 @@ class ResearchTests(unittest.TestCase):
         asset["finance"]["observed"]=OPEN.isoformat()
         self.assertRaises(ValueError,decide)
 
+    def test_activity_counts_only_filled_shares_and_includes_idle_days(self):
+        book=ledger.new()
+        days=[]
+        for day,price,target in [(DAY,100,1200),(NEXT,110,0)]:
+            bars={"SPY":dict(date=day,open=price,volume=1,source="synthetic")}
+            equity=ledger.balance(book,{"SPY":price})
+            fills=ledger.execute(book,day,ledger.orders(book,{"SPY":target}),bars)
+            days.append((day,equity,fills))
+        # 首日仅能买 999 股，卖出前资产含剩余现金和隔夜涨幅。
+        days.append((model.cal.shift(NEXT),ledger.balance(book,{}),[]))
+        report=model._activity(days)
+        self.assertEqual((report["buy_usd"],report["sell_usd"]),(99900,109890))
+        self.assertEqual((report["buy_fees_usd"],report["sell_fees_usd"]),(49.95,54.95))
+        self.assertEqual(report["daily_turnover_pct"],round(100*(.999+109890/109940.05)/3,6))
+
+    def test_activity_uses_prior_close_and_ignores_future_prices(self):
+        data=deepcopy(self.raw)
+        rows=data["SPY"]
+        rows[-241]["close"]=100
+        rows[-240]["open"]=90
+        with patch.object(model,"signals",return_value={}), patch.object(model,"HISTORY",{"SPY":"SPY"}):
+            before=model.replay(data)["metrics"]["SPY"]
+            rows[-240]["close"]=105
+            rows[-180]["open"]=120
+            after=model.replay(data)["metrics"]["SPY"]
+        self.assertEqual(before["first_day_activity"]["buy_usd"],999*90)
+        self.assertEqual(before["first_day_activity"],after["first_day_activity"])
+        self.assertEqual(before["activity_windows"][0],after["activity_windows"][0])
+        self.assertEqual(before["activity_windows"][0]["daily_turnover_pct"],89.91/60)
+
     def test_history_uses_only_price_controls_and_open_prices(self):
         result=model.replay(self.raw)
         self.assertEqual(result["days"],240)
@@ -86,6 +116,15 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(result["metrics"]["QQQ"]["trades"],1)
         for k,m in result["metrics"].items():
             self.assertEqual(len(m["windows"]),4)
+            windows=m["activity_windows"]
+            self.assertEqual(len(windows),4)
+            for i,w in enumerate(windows):
+                self.assertEqual((w["start"],w["end"],w["days"]),
+                                 (result["curve"][60*i]["day"],result["curve"][60*i+59]["day"],60))
+            self.assertEqual(sum(ledger.cents(w[key]) for w in windows
+                                 for key in ("buy_fees_usd","sell_fees_usd")),ledger.cents(m["costs"]))
+            if k in ("equal","QQQ","SPY"):
+                self.assertTrue(all(w["daily_turnover_pct"]==0 for w in windows[1:]))
             self.assertAlmostEqual(result["curve"][-1][k],m["net_pct"],places=3)
         # 从首日开盘、冻结股数及示例费用独立复算 ETF 的期末美元余额。
         rows=self.raw["SPY"]

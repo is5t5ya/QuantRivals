@@ -173,22 +173,48 @@ def plan(series, books, evidence, frozen_at):
                 scores=scores, reviews=reviews, evidence=evidence, targets=targets, orders=queues)
 
 
+def _activity(days):
+    """按成交归因，参考 DeMiguel、Garlappi、Uppal（2009）《Optimal Versus Naive
+    Diversification: How Inefficient is the 1/N Portfolio Strategy?》式 (15)。
+    用成交前开盘资产归一化实际双边成交额，空交易日也计入日均值。
+    """
+    amounts = {"buy": 0, "sell": 0}
+    fees = {"buy": 0, "sell": 0}
+    turnover = []
+    for day, equity, fills in days:
+        gross = 0
+        for fill in fills:
+            amount = fill["filled"] * cash.cents(fill["price"])
+            amounts[fill["side"]] += amount
+            fees[fill["side"]] += cash.cents(fill["fee"])
+            gross += amount
+        turnover.append(gross / equity if gross else 0.)
+    return dict(start=days[0][0], end=days[-1][0], days=len(days),
+                buy_usd=amounts["buy"]/100, sell_usd=amounts["sell"]/100,
+                buy_fees_usd=fees["buy"]/100, sell_fees_usd=fees["sell"]/100,
+                daily_turnover_pct=round(100 * math.fsum(turnover) / len(days), 6))
+
+
 def replay(series):
     """连续 240 次开盘。历史没有当时已知的财报、新闻与利率快照，禁止模拟多空评议。"""
     n = len(series["SPY"])
     first = n-DAYS-1
     books = {m:cash.new() for m in HISTORY}
+    activity = {m:[] for m in books}
     cache, curve, errors = {}, [], []
     for t in range(first, n-1):
         scores = signals(series, t, cache)
         last = {k:v[t]["close"] for k,v in series.items()}
         bars = {k:v[t+1] for k,v in series.items()}
         day = bars["SPY"]["date"]
+        opens = {k:b["open"] for k,b in bars.items()}
         prices = {k:b["close"] for k,b in bars.items()}
         point = {"day": day}
         for m, book in books.items():
             target, _ = allocate(m, scores, book, last)
-            cash.execute(book, day, cash.orders(book, target), bars)
+            equity = cash.balance(book, opens)
+            fills = cash.execute(book, day, cash.orders(book, target), bars)
+            activity[m].append((day, equity, fills))
             point[m] = cash.mark(book, day, prices)
         curve.append(point)
         if t+2 < n:
@@ -203,7 +229,10 @@ def replay(series):
         data = cash.snapshot(book, prices, day)
         data.pop("positions")
         data["windows"] = []
+        data["first_day_activity"] = _activity(activity[m][:1])
+        data["activity_windows"] = []
         for i in range(0, DAYS, 60):
+            data["activity_windows"].append(_activity(activity[m][i:i+60]))
             current = curve[i+59][m]
             prev = curve[i-1][m] if i else 0
             data["windows"].append(round(100*((100+current)/(100+prev)-1), 3))
