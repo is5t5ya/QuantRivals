@@ -107,6 +107,34 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(before["activity_windows"][0],after["activity_windows"][0])
         self.assertEqual(before["activity_windows"][0]["daily_turnover_pct"],89.91/60)
 
+    def test_pnl_follows_filled_positions_across_window_boundary(self):
+        data=deepcopy(self.raw)
+        rows=data["SPY"][-240:]
+        for row in rows:
+            row.update(open=100,close=100,high=120,low=80)
+        rows[59]["close"]=105
+        rows[60].update(open=110,close=85)
+
+        def windows():
+            # 第一段末日超额申购，第二段首日清仓。其后只发生资金结算。
+            plans=[({}, {}) for _ in rows]
+            plans[59]=({"SPY":1200}, {})
+            with patch.object(model,"signals",return_value={}), patch.object(model,"allocate",side_effect=plans), \
+                    patch.object(model,"HISTORY",{"SPY":"SPY"}):
+                return model.replay(data)["metrics"]["SPY"]["pnl_windows"]
+
+        first,second,*rest=windows()
+        # 实买 999 股，每股日内和隔夜各赚 5 美元，卖出后的下跌不计。
+        self.assertEqual((first["overnight_usd"],first["intraday_usd"],first["net_usd"]),
+                         (0,4995,4945.05))
+        self.assertEqual((second["overnight_usd"],second["intraday_usd"],second["net_usd"]),
+                         (4995,0,4940.05))
+        self.assertTrue(all(w["net_usd"]==0 for w in rest))
+        rows[60].update(open=90,close=115)
+        changed=windows()
+        self.assertEqual(changed[0],first)
+        self.assertEqual(changed[1]["overnight_usd"],-14985)
+
     def test_history_uses_only_price_controls_and_open_prices(self):
         result=model.replay(self.raw)
         self.assertEqual(result["days"],240)
@@ -118,9 +146,18 @@ class ResearchTests(unittest.TestCase):
             self.assertEqual(len(m["windows"]),4)
             windows=m["activity_windows"]
             self.assertEqual(len(windows),4)
+            self.assertEqual(len(m["pnl_windows"]),4)
+            total=ledger.START
             for i,w in enumerate(windows):
+                pnl=m["pnl_windows"][i]
+                self.assertEqual((pnl["start"],pnl["end"]),(w["start"],w["end"]))
+                net=ledger.cents(pnl["overnight_usd"])+ledger.cents(pnl["intraday_usd"])
+                net-=ledger.cents(w["buy_fees_usd"])+ledger.cents(w["sell_fees_usd"])
+                self.assertEqual(net,ledger.cents(pnl["net_usd"]))
+                total+=net
                 self.assertEqual((w["start"],w["end"],w["days"]),
                                  (result["curve"][60*i]["day"],result["curve"][60*i+59]["day"],60))
+            self.assertEqual(total,ledger.cents(m["total"]))
             self.assertEqual(sum(ledger.cents(w[key]) for w in windows
                                  for key in ("buy_fees_usd","sell_fees_usd")),ledger.cents(m["costs"]))
             if k in ("equal","QQQ","SPY"):

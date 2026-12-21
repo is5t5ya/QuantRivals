@@ -201,6 +201,7 @@ def replay(series):
     first = n-DAYS-1
     books = {m:cash.new() for m in HISTORY}
     activity = {m:[] for m in books}
+    pnl = {m:[] for m in books}
     cache, curve, errors = {}, [], []
     for t in range(first, n-1):
         scores = signals(series, t, cache)
@@ -213,9 +214,12 @@ def replay(series):
         for m, book in books.items():
             target, _ = allocate(m, scores, book, last)
             equity = cash.balance(book, opens)
+            overnight = equity - book["close"]
             fills = cash.execute(book, day, cash.orders(book, target), bars)
+            after_open = cash.balance(book, opens)
             activity[m].append((day, equity, fills))
             point[m] = cash.mark(book, day, prices)
+            pnl[m].append((overnight, book["close"] - after_open, book["close"] - book["prior"]))
         curve.append(point)
         if t+2 < n:
             for k,s in scores.items():
@@ -231,8 +235,13 @@ def replay(series):
         data["windows"] = []
         data["first_day_activity"] = _activity(activity[m][:1])
         data["activity_windows"] = []
+        data["pnl_windows"] = []
         for i in range(0, DAYS, 60):
             data["activity_windows"].append(_activity(activity[m][i:i+60]))
+            overnight, intraday, net = map(sum, zip(*pnl[m][i:i+60]))
+            data["pnl_windows"].append(dict(start=curve[i]["day"], end=curve[i+59]["day"],
+                                            overnight_usd=overnight/100, intraday_usd=intraday/100,
+                                            net_usd=net/100))
             current = curve[i+59][m]
             prev = curve[i-1][m] if i else 0
             data["windows"].append(round(100*((100+current)/(100+prev)-1), 3))
