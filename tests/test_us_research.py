@@ -11,6 +11,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"code"))
 from agent import planner, us_research as model, us_forward as live
 from core import us_book as ledger
 from core.files import load
+from markets import us_evidence
 from markets.us_symbols import ISSUERS, SYMBOLS, POOL
 from us_service import USDesk
 from us_fixture import prices, evidence, quotes, BEFORE, OPEN, DAY, NEXT
@@ -77,15 +78,72 @@ class ResearchTests(unittest.TestCase):
         asset["finance"]["observed"]=OPEN.isoformat()
         self.assertRaises(ValueError,decide)
 
+    def test_premarket_news_cutoff_through_opening_fees(self):
+        # 盘前取得新闻，一分钟后冻结。观察后、冻结前发布的标题也不可回填。
+        freeze_at = BEFORE + timedelta(minutes=1)
+
+        def run(second):
+            data = evidence(at=freeze_at)
+            asset = data["assets"]["AAPL"]
+            url = asset["news"]["url"]
+            feed = f"""<rss><channel>
+                <item><title>Apple falls</title><link>{url}/a</link>
+                <pubDate>15 Dec 2026 07:00:00 -0500</pubDate></item>
+                <item><title>Apple beats forecasts</title><link>{url}/b</link>
+                <pubDate>15 Dec 2026 12:00:{second:02d} GMT</pubDate></item>
+                </channel></rss>"""
+            asset["finance"]["vote"] = 0
+            with patch.object(us_evidence, "read", return_value=feed.encode()), \
+                    patch.object(us_evidence, "utc", return_value=BEFORE):
+                asset["news"] = us_evidence.news("AAPL")
+            state = live.empty()
+            live.close(state, self.raw)
+            plan = live.freeze(state, self.raw, data, freeze_at)
+            execution = live.quotes(state, quotes(self.raw), OPEN)
+            return plan, execution
+
+        plan, execution = run(1)
+        self.assertEqual(run(59), (plan, execution))
+        self.assertEqual((plan["day"], execution["day"]), (DAY, NEXT))
+        news = plan["evidence"]["assets"]["AAPL"]["news"]
+        self.assertEqual([x["published"] for x in news["items"]], [BEFORE.isoformat()])
+        self.assertEqual(plan["reviews"]["AAPL"]["factor"], .5)
+        qty = 1_000_000 // ledger.cents(self.raw["AAPL"][-1]["close"])  # 一万美元
+        self.assertEqual(plan["targets"]["rivals"]["AAPL"], qty)
+        fill = next(f for f in execution["fills"]["rivals"] if f["code"] == "AAPL")
+        amount = qty * ledger.cents(quotes(self.raw)["AAPL"]["open"])
+        self.assertEqual(fill["filled"], qty)
+        self.assertEqual(ledger.cents(fill["fee"]), (amount * 5 + 5000) // 10000)
+
+        # 将正面消息提前至观察瞬间，两票抵消，纯量价对照不受影响。
+        neutral, other = run(0)
+        self.assertEqual(neutral["reviews"]["AAPL"]["factor"], 1)
+        self.assertEqual(neutral["targets"]["rivals"]["AAPL"], plan["targets"]["ridge"]["AAPL"])
+        self.assertGreater(neutral["targets"]["rivals"]["AAPL"], qty)
+        self.assertEqual(other["fills"]["ridge"], execution["fills"]["ridge"])
+
     def test_history_uses_only_price_controls_and_open_prices(self):
         result=model.replay(self.raw)
         self.assertEqual(result["days"],240)
         self.assertNotIn("rivals",result["metrics"])
         self.assertEqual(result["validation"]["count"],239*len(POOL))
+        windows=result["validation"]["windows"]
+        self.assertEqual([w["count"] for w in windows],[d*len(POOL) for d in (59,60,60,60)])
+        for i,w in enumerate(windows):
+            self.assertEqual(w["start"],result["curve"][60*i]["day"])
+            self.assertEqual(w["end"],result["curve"][60*i+59]["day"])
+            self.assertEqual(w["last_signal"],self.raw["SPY"][-183+60*i]["date"])
         self.assertEqual(result["metrics"]["equal"]["trades"],12)
         self.assertEqual(result["metrics"]["QQQ"]["trades"],1)
         for k,m in result["metrics"].items():
             self.assertEqual(len(m["windows"]),4)
+            parts=m["attribution"]
+            self.assertEqual(len(parts),4)
+            self.assertAlmostEqual(sum(p["costs"] for p in parts),m["costs"])
+            for i,p in enumerate(parts):
+                self.assertEqual(p["start"],result["curve"][60*i]["day"])
+                self.assertEqual(p["end"],result["curve"][60*i+59]["day"])
+                self.assertAlmostEqual(p["gross_pct"]-p["cost_bp"]/100,m["windows"][i],delta=.0006)
             self.assertAlmostEqual(result["curve"][-1][k],m["net_pct"],places=3)
         # 从首日开盘、冻结股数及示例费用独立复算 ETF 的期末美元余额。
         rows=self.raw["SPY"]
@@ -95,6 +153,56 @@ class ResearchTests(unittest.TestCase):
             qty-=1
         expected=ledger.START+qty*(close-op)-ledger.cost(qty*op)
         self.assertEqual(result["metrics"]["SPY"]["total"],expected/100)
+
+    def test_validation_waits_for_second_open_across_windows(self):
+        data=deepcopy(self.raw)
+        for row in data["AAPL"][-240:]:
+            row.update(open=100.,close=100.,high=102.,low=99.)
+        scores={"AAPL":dict(mean=0.,score=100.,shrink=25.,ensemble=50.)}
+        with patch.object(model,"signals",return_value=scores), patch.object(model,"allocate",return_value=({},{})):
+            before=model.replay(data)["validation"]
+            data["AAPL"][-180]["open"]=101.
+            after=model.replay(data)["validation"]
+        first,second=after["windows"][:2]
+        self.assertEqual(first,before["windows"][0])
+        self.assertIsNone(first["score"])
+        self.assertEqual(second["first_signal"],data["SPY"][-182]["date"])
+        # 第 61、62 日分别兑现上涨和回落，其余日期实际收益为零。
+        down=(100/101-1)*10000
+        for key,pred in (("score",100),("shrink",25),("ensemble",50)):
+            for segment,n in ((second,60),(after,239)):
+                loss=(100-pred)**2+(down-pred)**2+(n-2)*pred**2
+                self.assertEqual(segment[key],round(100*(1-loss/(100**2+down**2)),4))
+
+    def test_cost_windows_use_filled_shares_and_carry_positions(self):
+        data=deepcopy(self.raw)
+        for row in data["AAPL"][-241:]:
+            row.update(open=100.,close=100.,high=101.,low=99.)
+        data["AAPL"][-240].update(open=110.,high=111.)
+        # 首次开盘跳空，计划买 1000 股，现金只够 908 股。第 61 日清仓。
+        boundary=data["SPY"][-180]["date"]
+        def hold(method,scores,book,last):
+            if not book["count"]:
+                return {"AAPL":1000}, {}
+            if book["last_mark"] < data["SPY"][-181]["date"]:
+                return {"AAPL":book["positions"]["AAPL"]["qty"]}, {}
+            return {}, {}
+
+        with patch.object(model,"signals",return_value={}), patch.object(model,"allocate",hold):
+            parts=model.replay(data)["metrics"]["ridge"]["attribution"]
+            data["AAPL"][-180].update(open=120.,high=121.)
+            changed=model.replay(data)["metrics"]["ridge"]["attribution"]
+        self.assertEqual(parts[0],changed[0])
+        self.assertEqual(parts[0]["traded"],99880)
+        self.assertEqual(parts[0]["turnover_pct"],99.88)
+        self.assertEqual(parts[0]["costs"],49.94)
+        self.assertEqual(parts[1]["start"],boundary)
+        self.assertEqual(parts[1]["initial"],90870.06)
+        self.assertEqual(parts[1]["traded"],90800)
+        self.assertEqual(parts[1]["costs"],45.4)
+        self.assertEqual(parts[1]["turnover_pct"],round(90800/90870.06*100,4))
+        self.assertEqual(changed[1]["traded"],108960)
+        self.assertEqual(parts[2]["traded"],0)
 
 
 class ForwardTests(unittest.TestCase):
