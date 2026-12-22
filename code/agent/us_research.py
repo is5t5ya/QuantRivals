@@ -195,6 +195,14 @@ def _activity(days):
                 daily_turnover_pct=round(100 * math.fsum(turnover) / len(days), 6))
 
 
+def _validation(errors):
+    """相对同股滚动均值的样本外 R²，按百分数报告。"""
+    base = math.fsum(x["mean"] for x in errors)
+    result = {key:round(100*(1-math.fsum(x[key] for x in errors)/base), 4) if base else None
+              for key in ("score","shrink")}
+    return dict(**result, count=len(errors))
+
+
 def replay(series):
     """连续 240 次开盘。历史没有当时已知的财报、新闻与利率快照，禁止模拟多空评议。"""
     n = len(series["SPY"])
@@ -202,7 +210,8 @@ def replay(series):
     books = {m:cash.new() for m in HISTORY}
     activity = {m:[] for m in books}
     pnl = {m:[] for m in books}
-    cache, curve, errors = {}, [], []
+    cache, curve = {}, []
+    error_windows = [[] for _ in range(0, DAYS, 60)]
     for t in range(first, n-1):
         scores = signals(series, t, cache)
         last = {k:v[t]["close"] for k,v in series.items()}
@@ -222,12 +231,15 @@ def replay(series):
             pnl[m].append((overnight, book["close"] - after_open, book["close"] - book["prior"]))
         curve.append(point)
         if t+2 < n:
+            # 第二次开盘才可核验收益，跨段标签归入下一段。
+            errors = error_windows[(t+2 - (first+1)) // 60]
             for k,s in scores.items():
                 realized = (series[k][t+2]["open"]/bars[k]["open"]-1)*10000
                 errors.append({key:(realized-s[key])**2 for key in ("mean","score","shrink")})
-    base = math.fsum(x["mean"] for x in errors)
-    validation = {key:round(100*(1-math.fsum(x[key] for x in errors)/base), 4) if base else None
-                  for key in ("score","shrink")}
+    validation = _validation([x for group in error_windows for x in group])
+    validation["windows"] = [
+        dict(start=curve[i]["day"], end=curve[i+59]["day"], **_validation(group))
+        for i, group in zip(range(0, DAYS, 60), error_windows)]
     results = {}
     for m, book in books.items():
         data = cash.snapshot(book, prices, day)
@@ -247,4 +259,4 @@ def replay(series):
             data["windows"].append(round(100*((100+current)/(100+prev)-1), 3))
         results[m] = data
     return dict(start=curve[0]["day"], end=curve[-1]["day"], days=DAYS, metrics=results,
-                validation=dict(**validation, count=len(errors)), curve=curve)
+                validation=validation, curve=curve)

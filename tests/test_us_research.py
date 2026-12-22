@@ -135,11 +135,39 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(changed[0],first)
         self.assertEqual(changed[1]["overnight_usd"],-14985)
 
+    def test_validation_waits_for_second_open_across_windows(self):
+        data=deepcopy(self.raw)
+        symbol=next(iter(POOL))
+        rows=data[symbol][-240:]
+        for row in rows:
+            row.update(open=100,close=100,high=102,low=99)
+
+        def forecast(series,t,cache):
+            # 仅在第 59 个执行日收盘预测一次非零收益。
+            bp=100 if series[symbol][t]["date"]==rows[58]["date"] else 0
+            return {symbol:dict(mean=0,score=bp,shrink=bp/2)}
+
+        with patch.object(model,"signals",side_effect=forecast), patch.object(model,"HISTORY",{"SPY":"SPY"}):
+            flat=model.replay(data)
+            for row in rows[60:]:
+                row["open"]=101
+            changed=model.replay(data)
+        windows=changed["validation"]["windows"]
+        self.assertEqual([w["count"] for w in windows],[59,60,60,60])
+        self.assertEqual(windows[0],flat["validation"]["windows"][0])
+        self.assertIsNone(windows[0]["score"])
+        self.assertEqual((windows[1]["start"],windows[1]["end"]),(rows[60]["date"],rows[119]["date"]))
+        self.assertEqual((windows[1]["score"],windows[1]["shrink"]),(100,75))
+        self.assertEqual(changed["validation"]["shrink"],75)
+        self.assertEqual(changed["metrics"],flat["metrics"])
+
     def test_history_uses_only_price_controls_and_open_prices(self):
         result=model.replay(self.raw)
         self.assertEqual(result["days"],240)
         self.assertNotIn("rivals",result["metrics"])
         self.assertEqual(result["validation"]["count"],239*len(POOL))
+        self.assertEqual([w["count"] for w in result["validation"]["windows"]],
+                         [n*len(POOL) for n in (59,60,60,60)])
         self.assertEqual(result["metrics"]["equal"]["trades"],12)
         self.assertEqual(result["metrics"]["QQQ"]["trades"],1)
         for k,m in result["metrics"].items():
