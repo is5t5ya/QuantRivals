@@ -203,6 +203,25 @@ def _validation(errors):
     return dict(**result, count=len(errors))
 
 
+def _max_drawdown(closes):
+    """截至最后一次收盘的最深回撤。初始资金对应的峰值没有交易日期。"""
+    peak, peak_index = cash.START, -1
+    worst_loss, worst_peak = 0, cash.START
+    for i, (_, value) in enumerate(closes):
+        if value >= peak:
+            peak, peak_index = value, i
+        # 用美分交叉相乘，等深时保留首次低点。
+        elif (peak - value) * worst_peak > worst_loss * peak:
+            worst_loss, worst_peak = peak - value, peak
+            start, trough = peak_index, i
+    if not worst_loss:
+        return None
+    end = next((i for i in range(trough + 1, len(closes)) if closes[i][1] >= worst_peak), len(closes))
+    return dict(peak=closes[start][0] if start >= 0 else None, trough=closes[trough][0],
+                recovered=closes[end][0] if end < len(closes) else None,
+                underwater_days=end - start - 1, depth_pct=round(100 * (1 - (worst_peak - worst_loss) / worst_peak), 4))
+
+
 def replay(series):
     """连续 240 次开盘。历史没有当时已知的财报、新闻与利率快照，禁止模拟多空评议。"""
     n = len(series["SPY"])
@@ -210,6 +229,7 @@ def replay(series):
     books = {m:cash.new() for m in HISTORY}
     activity = {m:[] for m in books}
     pnl = {m:[] for m in books}
+    closes = {m:[] for m in books}
     cache, curve = {}, []
     error_windows = [[] for _ in range(0, DAYS, 60)]
     for t in range(first, n-1):
@@ -228,6 +248,7 @@ def replay(series):
             after_open = cash.balance(book, opens)
             activity[m].append((day, equity, fills))
             point[m] = cash.mark(book, day, prices)
+            closes[m].append((day, book["close"]))
             pnl[m].append((overnight, book["close"] - after_open, book["close"] - book["prior"]))
         curve.append(point)
         if t+2 < n:
@@ -248,7 +269,10 @@ def replay(series):
         data["first_day_activity"] = _activity(activity[m][:1])
         data["activity_windows"] = []
         data["pnl_windows"] = []
+        data["drawdown_to_date"] = []
         for i in range(0, DAYS, 60):
+            data["drawdown_to_date"].append(dict(as_of=curve[i+59]["day"],
+                                                 episode=_max_drawdown(closes[m][:i+60])))
             data["activity_windows"].append(_activity(activity[m][i:i+60]))
             overnight, intraday, net = map(sum, zip(*pnl[m][i:i+60]))
             data["pnl_windows"].append(dict(start=curve[i]["day"], end=curve[i+59]["day"],

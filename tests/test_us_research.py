@@ -135,6 +135,37 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(changed[0],first)
         self.assertEqual(changed[1]["overnight_usd"],-14985)
 
+    def test_drawdown_ties_and_later_deeper_loss(self):
+        start=ledger.START
+        path=[("a",start),("b",start)]
+        self.assertIsNone(model._max_drawdown(path))
+        path.extend([("c",start-1),("d",start-1),("e",start),("f",start-1)])
+        episode=model._max_drawdown(path)
+        self.assertEqual((episode["peak"],episode["trough"],episode["recovered"]),("b","c","e"))
+        self.assertEqual(episode["underwater_days"],2)
+        path.append(("g",start-2))
+        self.assertEqual(model._max_drawdown(path)["trough"],"g")
+
+    def test_drawdown_cutoff_includes_fees_and_waits_for_recovery(self):
+        data=deepcopy(self.raw)
+        rows=data["SPY"][-241:]
+        for row in rows:
+            row.update(open=100,close=100,high=102,low=99)
+        with patch.object(model,"signals",return_value={}), patch.object(model,"HISTORY",{"SPY":"SPY"}):
+            flat=model.replay(data)["metrics"]["SPY"]
+            for row in rows[61:]:
+                row["close"]=101
+            changed=model.replay(data)["metrics"]["SPY"]
+        first=flat["drawdown_to_date"][0]
+        self.assertEqual(first,changed["drawdown_to_date"][0])
+        self.assertEqual(first["as_of"],rows[60]["date"])
+        after_fee=ledger.START-ledger.cost(999*10000)
+        self.assertEqual(first["episode"],dict(peak=None,trough=rows[1]["date"],recovered=None,
+                                              underwater_days=60,depth_pct=round(100*(1-after_fee/ledger.START),4)))
+        self.assertEqual(flat["drawdown_to_date"][-1]["episode"]["underwater_days"],240)
+        second=changed["drawdown_to_date"][1]["episode"]
+        self.assertEqual(second,dict(first["episode"],recovered=rows[61]["date"]))
+
     def test_validation_waits_for_second_open_across_windows(self):
         data=deepcopy(self.raw)
         symbol=next(iter(POOL))
@@ -171,6 +202,10 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(result["metrics"]["equal"]["trades"],12)
         self.assertEqual(result["metrics"]["QQQ"]["trades"],1)
         for k,m in result["metrics"].items():
+            self.assertEqual([w["as_of"] for w in m["drawdown_to_date"]],
+                             [w["end"] for w in m["activity_windows"]])
+            episode=m["drawdown_to_date"][-1]["episode"]
+            self.assertEqual(episode["depth_pct"] if episode else 0,m["drawdown_pct"])
             self.assertEqual(len(m["windows"]),4)
             windows=m["activity_windows"]
             self.assertEqual(len(windows),4)
