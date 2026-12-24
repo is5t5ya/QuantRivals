@@ -1,6 +1,7 @@
 """美股固定样本。收盘量价基线、带证据的多空评议与次日开盘历史实验。"""
 from datetime import datetime
 import math
+from random import Random
 
 from agent import planner
 from agent.validation import WINDOW, MIN_BARS
@@ -222,6 +223,52 @@ def _max_drawdown(closes):
                 underwater_days=end - start - 1, depth_pct=round(100 * (1 - (worst_peak - worst_loss) / worst_peak), 4))
 
 
+def _stationary_indices(n, rng):
+    """平均块长 10 个交易日，连续块到末日后绕回首日。"""
+    i = rng.randrange(n)
+    yield i
+    for _ in range(n-1):
+        i = rng.randrange(n) if rng.random() < .1 else (i+1) % n
+        yield i
+
+
+def _reality_check(closes):
+    """Sullivan、Timmermann、White（1999）《Data-Snooping, Technical Trading
+    Rule Performance, and the Bootstrap》式 (4)–(6) 与附录 C。
+    固定比较整组历史变体与纯量价。只在回放结束后读取扣费收盘资产。
+    """
+    if "ridge" not in closes or not TESTS.keys() <= closes.keys():
+        return None
+    dates = [day for day, _ in closes["ridge"]]
+    n = len(dates)
+
+    def returns(method):
+        rows = closes[method]
+        if [day for day, _ in rows] != dates:
+            raise ValueError("联合检验需要相同的执行日")
+        previous = cash.START
+        for _, value in rows:
+            yield math.log1p((value-previous)/previous)
+            previous = value
+
+    base = list(returns("ridge"))
+    excess = {k: [x-y for x, y in zip(returns(k), base)] for k in TESTS}
+    totals = {k: math.fsum(row) for k, row in excess.items()}
+    # 所有样本等长，观测和重采样统计量同时省略 1/sqrt(n)。
+    observed = max(totals.values())
+    seed, repeats = 1999, 500
+    rng = Random(seed)
+    hits = 0
+    for _ in range(repeats):
+        indices = list(_stationary_indices(n, rng))
+        centered = max(math.fsum(row[i] for i in indices) - totals[k]
+                       for k, row in excess.items())
+        hits += centered >= observed
+    return dict(reference="ridge", days=n, as_of=dates[-1], seed=seed, repeats=repeats,
+                mean_log_excess_bp={k: round(v*10000/n, 6) for k, v in totals.items()},
+                p_value=(hits+1)/(repeats+1))
+
+
 def replay(series):
     """连续 240 次开盘。历史没有当时已知的财报、新闻与利率快照，禁止模拟多空评议。"""
     n = len(series["SPY"])
@@ -258,6 +305,7 @@ def replay(series):
                 realized = (series[k][t+2]["open"]/bars[k]["open"]-1)*10000
                 errors.append({key:(realized-s[key])**2 for key in ("mean","score","shrink")})
     validation = _validation([x for group in error_windows for x in group])
+    validation["reality_check"] = _reality_check(closes)
     validation["windows"] = [
         dict(start=curve[i]["day"], end=curve[i+59]["day"], **_validation(group))
         for i, group in zip(range(0, DAYS, 60), error_windows)]

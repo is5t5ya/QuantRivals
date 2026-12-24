@@ -1,6 +1,7 @@
 """截断重算、风险预算、历史隔离及模拟账本恢复。"""
 from copy import deepcopy
 from datetime import datetime, timedelta
+import math
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -192,8 +193,56 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(changed["validation"]["shrink"],75)
         self.assertEqual(changed["metrics"],flat["metrics"])
 
+    def test_stationary_blocks_wrap_and_restart(self):
+        with patch.object(model, "Random") as factory:
+            rng = factory.return_value
+            rng.randrange.side_effect = [3, 1]
+            rng.random.side_effect = [.9, .05, .3]
+            self.assertEqual(list(model._stationary_indices(4, rng)), [3, 0, 1, 2])
+
+    def test_reality_check_centers_each_method_before_taking_max(self):
+        flat = [(DAY, ledger.START), (NEXT, ledger.START)]
+        closes = {k: flat for k in ("ridge", *model.TESTS)}
+        self.assertEqual(model._reality_check(closes)["p_value"], 1)
+        closes["buffer"] = [(DAY, 11000000), (NEXT, 10100000)]
+        closes["trend"] = [(DAY, 9000000), (NEXT, 9900000)]
+        # 重抽首日时缓冲法超出观测值，重抽次日时趋势法超出。
+        # 按原顺序抽两日时各方法中心化后均为零。
+        draws = [[0, 0], [1, 1]] + [[0, 1]]*498
+        with patch.object(model, "_stationary_indices", side_effect=draws):
+            check = model._reality_check(closes)
+        self.assertEqual(check["p_value"], 3/501)
+        self.assertAlmostEqual(check["mean_log_excess_bp"]["buffer"], math.log(1.01)*5000, places=5)
+        closes["trend"] = flat[::-1]
+        self.assertRaises(ValueError, model._reality_check, closes)
+
+    def test_reality_check_uses_net_books_through_cutoff(self):
+        data = deepcopy(self.raw)
+        for row in data["AAPL"]:
+            row.update(open=100, close=100, low=99, high=101)
+        methods = {k:k for k in ("ridge", *model.TESTS)}
+
+        def target(method, scores, book, prices):
+            return ({"AAPL": 200} if method == "buffer" else {}), {}
+
+        with patch.object(model, "signals", return_value={}), patch.object(model, "allocate", target), \
+                patch.object(model, "HISTORY", methods):
+            before = model.replay(model.panel(data, DAY))["validation"]["reality_check"]
+            data["AAPL"].append(dict(date=NEXT, open=120, close=130))
+            after = model.replay(model.panel(data, DAY))["validation"]["reality_check"]
+        self.assertEqual(before, after)
+        self.assertEqual((before["as_of"], before["days"]), (DAY, 240))
+        # 全期价格不变，只有首日买入 200 股的 10 美元费用。
+        expected = math.log(99990/100000)*10000/240
+        self.assertAlmostEqual(before["mean_log_excess_bp"]["buffer"], expected, places=5)
+
     def test_history_uses_only_price_controls_and_open_prices(self):
         result=model.replay(self.raw)
+        check=result["validation"]["reality_check"]
+        self.assertEqual(set(check["mean_log_excess_bp"]),set(model.TESTS))
+        for key, bp in check["mean_log_excess_bp"].items():
+            ratio=result["metrics"][key]["total"]/result["metrics"]["ridge"]["total"]
+            self.assertAlmostEqual(bp, math.log(ratio)*10000/240, places=5)
         self.assertEqual(result["days"],240)
         self.assertNotIn("rivals",result["metrics"])
         self.assertEqual(result["validation"]["count"],239*len(POOL))
