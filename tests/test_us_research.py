@@ -193,6 +193,40 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(changed["validation"]["shrink"],75)
         self.assertEqual(changed["metrics"],flat["metrics"])
 
+    def test_rank_ic_uses_daily_pairs_and_second_open_cutoff(self):
+        data = deepcopy(self.raw)
+        keys = list(POOL)[:3]
+        first = len(data["SPY"]) - model.DAYS
+        for j, k in enumerate(keys):
+            for i, row in enumerate(data[k][first:]):
+                row.update(open=100 if i < 59 else 100+j, close=100, low=95, high=105)
+
+        def forecast(series, t, cache):
+            # 仅第 59 日收盘的收缩预测有区分度，收益在第 61 日开盘揭晓。
+            return {k: dict(mean=0, score=j, shrink=-j if t == first+58 else 0)
+                    for j, k in enumerate(keys)}
+
+        with patch.object(model, "signals", side_effect=forecast), patch.object(model, "HISTORY", {"SPY":"SPY"}):
+            before = model.replay(data)
+            for k in keys:
+                for row in data[k][first+60:]:
+                    row["open"] = 100
+            after = model.replay(data)
+        a, b = after["validation"]["windows"][:2]
+        self.assertEqual(a, before["validation"]["windows"][0])
+        self.assertEqual(a["rank_ic"]["score"], dict(ic=1, ic_days=1))
+        self.assertEqual(a["rank_ic"]["shrink"], dict(ic=None, ic_days=0))
+        self.assertEqual(b["rank_ic"]["score"], dict(ic=-1, ic_days=1))
+        self.assertEqual(after["validation"]["rank_ic"]["score"], dict(ic=0, ic_days=2))
+        self.assertEqual(after["validation"]["rank_ic"]["shrink"], dict(ic=1, ic_days=1))
+        self.assertEqual(before["metrics"], after["metrics"])
+
+    def test_rank_ic_uses_average_ranks_for_ties(self):
+        scores = [dict(score=x, shrink=0) for x in (10, 10, 30)]
+        daily = model._rank_ic(scores, [1, 2, 3])
+        self.assertAlmostEqual(daily["score"], math.sqrt(3)/2)
+        self.assertIsNone(daily["shrink"])
+
     def test_stationary_blocks_wrap_and_restart(self):
         with patch.object(model, "Random") as factory:
             rng = factory.return_value

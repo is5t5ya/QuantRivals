@@ -2,6 +2,7 @@
 from datetime import datetime
 import math
 from random import Random
+from statistics import correlation
 
 from agent import planner
 from agent.validation import WINDOW, MIN_BARS
@@ -196,12 +197,30 @@ def _activity(days):
                 daily_turnover_pct=round(100 * math.fsum(turnover) / len(days), 6))
 
 
-def _validation(errors):
-    """相对同股滚动均值的样本外 R²，按百分数报告。"""
+def _rank_ic(scores, realized):
+    """Chen 等（2026）《Trained, Frozen, or Absent: Identifying What a Quantum
+    Layer Contributes to Cross-Sectional Equity Ranking》5.5 节的同日秩相关。
+    """
+    result = {}
+    for key in ("score", "shrink"):
+        pred = [s[key] for s in scores]
+        result[key] = (correlation(pred, realized, method="ranked")
+                       if len(set(pred)) > 1 and len(set(realized)) > 1 else None)
+    return result
+
+
+def _validation(days):
+    """样本外 R² 按股票样本汇总，秩相关按有效日期等权。"""
+    errors = [x for daily, _ in days for x in daily]
     base = math.fsum(x["mean"] for x in errors)
     result = {key:round(100*(1-math.fsum(x[key] for x in errors)/base), 4) if base else None
               for key in ("score","shrink")}
-    return dict(**result, count=len(errors))
+    rank_ic = {}
+    for key in result:
+        values = [ic[key] for _, ic in days if ic[key] is not None]
+        rank_ic[key] = dict(ic=round(math.fsum(values)/len(values), 5) if values else None,
+                            ic_days=len(values))
+    return dict(**result, count=len(errors), rank_ic=rank_ic)
 
 
 def _max_drawdown(closes):
@@ -300,10 +319,11 @@ def replay(series):
         curve.append(point)
         if t+2 < n:
             # 第二次开盘才可核验收益，跨段标签归入下一段。
-            errors = error_windows[(t+2 - (first+1)) // 60]
-            for k,s in scores.items():
-                realized = (series[k][t+2]["open"]/bars[k]["open"]-1)*10000
-                errors.append({key:(realized-s[key])**2 for key in ("mean","score","shrink")})
+            window = error_windows[(t+2 - (first+1)) // 60]
+            realized = [(series[k][t+2]["open"]/bars[k]["open"]-1)*10000 for k in scores]
+            errors = [{key:(r-s[key])**2 for key in ("mean","score","shrink")}
+                      for s, r in zip(scores.values(), realized)]
+            window.append((errors, _rank_ic(scores.values(), realized)))
     validation = _validation([x for group in error_windows for x in group])
     validation["reality_check"] = _reality_check(closes)
     validation["windows"] = [
