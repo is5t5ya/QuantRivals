@@ -1,6 +1,8 @@
 """美股固定样本。收盘量价基线、带证据的多空评议与次日开盘历史实验。"""
 from datetime import datetime
 import math
+from random import Random
+from statistics import correlation
 
 from agent import planner
 from agent.validation import WINDOW, MIN_BARS
@@ -173,40 +175,198 @@ def plan(series, books, evidence, frozen_at):
                 scores=scores, reviews=reviews, evidence=evidence, targets=targets, orders=queues)
 
 
+def _activity(days):
+    """按成交归因，参考 DeMiguel、Garlappi、Uppal（2009）《Optimal Versus Naive
+    Diversification: How Inefficient is the 1/N Portfolio Strategy?》式 (15)。
+    用成交前开盘资产归一化实际双边成交额，空交易日也计入日均值。
+    """
+    amounts = {"buy": 0, "sell": 0}
+    fees = {"buy": 0, "sell": 0}
+    turnover = []
+    for day, equity, fills in days:
+        gross = 0
+        for fill in fills:
+            amount = fill["filled"] * cash.cents(fill["price"])
+            amounts[fill["side"]] += amount
+            fees[fill["side"]] += cash.cents(fill["fee"])
+            gross += amount
+        turnover.append(gross / equity if gross else 0.)
+    return dict(start=days[0][0], end=days[-1][0], days=len(days),
+                buy_usd=amounts["buy"]/100, sell_usd=amounts["sell"]/100,
+                buy_fees_usd=fees["buy"]/100, sell_fees_usd=fees["sell"]/100,
+                daily_turnover_pct=round(100 * math.fsum(turnover) / len(days), 6))
+
+
+def _rank_ic(scores, realized):
+    """Chen 等（2026）《Trained, Frozen, or Absent: Identifying What a Quantum
+    Layer Contributes to Cross-Sectional Equity Ranking》5.5 节的同日秩相关。
+    """
+    result = {}
+    for key in ("score", "shrink"):
+        pred = [s[key] for s in scores]
+        result[key] = (correlation(pred, realized, method="ranked")
+                       if len(set(pred)) > 1 and len(set(realized)) > 1 else None)
+    return result
+
+
+def _validation(days):
+    """样本外 R² 按股票样本汇总，秩相关按有效日期等权。"""
+    errors = [x for daily, _ in days for x in daily]
+    base = math.fsum(x["mean"] for x in errors)
+    result = {key:round(100*(1-math.fsum(x[key] for x in errors)/base), 4) if base else None
+              for key in ("score","shrink")}
+    rank_ic = {}
+    for key in result:
+        values = [ic[key] for _, ic in days if ic[key] is not None]
+        rank_ic[key] = dict(ic=round(math.fsum(values)/len(values), 5) if values else None,
+                            ic_days=len(values))
+    return dict(**result, count=len(errors), rank_ic=rank_ic)
+
+
+def _es95(closes, previous):
+    """参考 Bongaerts、Kang、van Dijk（2020）《Conditional Volatility Targeting》表 1。
+    对完整的 60 日分段或 240 日全期，取最差 5% 扣费日收益的相反数均值。
+    """
+    losses = []
+    for _, value in closes:
+        losses.append((previous - value) / previous)
+        previous = value
+    tail_days = len(losses) // 20
+    worst = sorted(losses, reverse=True)[:tail_days]
+    return dict(start=closes[0][0], end=closes[-1][0], tail_days=tail_days,
+                loss_pct=round(100 * math.fsum(worst) / tail_days, 6))
+
+
+def _max_drawdown(closes):
+    """截至最后一次收盘的最深回撤。初始资金对应的峰值没有交易日期。"""
+    peak, peak_index = cash.START, -1
+    worst_loss, worst_peak = 0, cash.START
+    for i, (_, value) in enumerate(closes):
+        if value >= peak:
+            peak, peak_index = value, i
+        # 用美分交叉相乘，等深时保留首次低点。
+        elif (peak - value) * worst_peak > worst_loss * peak:
+            worst_loss, worst_peak = peak - value, peak
+            start, trough = peak_index, i
+    if not worst_loss:
+        return None
+    end = next((i for i in range(trough + 1, len(closes)) if closes[i][1] >= worst_peak), len(closes))
+    return dict(peak=closes[start][0] if start >= 0 else None, trough=closes[trough][0],
+                recovered=closes[end][0] if end < len(closes) else None,
+                underwater_days=end - start - 1, depth_pct=round(100 * (1 - (worst_peak - worst_loss) / worst_peak), 4))
+
+
+def _stationary_indices(n, rng):
+    """平均块长 10 个交易日，连续块到末日后绕回首日。"""
+    i = rng.randrange(n)
+    yield i
+    for _ in range(n-1):
+        i = rng.randrange(n) if rng.random() < .1 else (i+1) % n
+        yield i
+
+
+def _reality_check(closes):
+    """Sullivan、Timmermann、White（1999）《Data-Snooping, Technical Trading
+    Rule Performance, and the Bootstrap》式 (4)–(6) 与附录 C。
+    固定比较整组历史变体与纯量价。只在回放结束后读取扣费收盘资产。
+    """
+    if "ridge" not in closes or not TESTS.keys() <= closes.keys():
+        return None
+    dates = [day for day, _ in closes["ridge"]]
+    n = len(dates)
+
+    def returns(method):
+        rows = closes[method]
+        if [day for day, _ in rows] != dates:
+            raise ValueError("联合检验需要相同的执行日")
+        previous = cash.START
+        for _, value in rows:
+            yield math.log1p((value-previous)/previous)
+            previous = value
+
+    base = list(returns("ridge"))
+    excess = {k: [x-y for x, y in zip(returns(k), base)] for k in TESTS}
+    totals = {k: math.fsum(row) for k, row in excess.items()}
+    # 所有样本等长，观测和重采样统计量同时省略 1/sqrt(n)。
+    observed = max(totals.values())
+    seed, repeats = 1999, 500
+    rng = Random(seed)
+    hits = 0
+    for _ in range(repeats):
+        indices = list(_stationary_indices(n, rng))
+        centered = max(math.fsum(row[i] for i in indices) - totals[k]
+                       for k, row in excess.items())
+        hits += centered >= observed
+    return dict(reference="ridge", days=n, as_of=dates[-1], seed=seed, repeats=repeats,
+                mean_log_excess_bp={k: round(v*10000/n, 6) for k, v in totals.items()},
+                p_value=(hits+1)/(repeats+1))
+
+
 def replay(series):
     """连续 240 次开盘。历史没有当时已知的财报、新闻与利率快照，禁止模拟多空评议。"""
     n = len(series["SPY"])
     first = n-DAYS-1
     books = {m:cash.new() for m in HISTORY}
-    cache, curve, errors = {}, [], []
+    activity = {m:[] for m in books}
+    pnl = {m:[] for m in books}
+    closes = {m:[] for m in books}
+    cache, curve = {}, []
+    error_windows = [[] for _ in range(0, DAYS, 60)]
     for t in range(first, n-1):
         scores = signals(series, t, cache)
         last = {k:v[t]["close"] for k,v in series.items()}
         bars = {k:v[t+1] for k,v in series.items()}
         day = bars["SPY"]["date"]
+        opens = {k:b["open"] for k,b in bars.items()}
         prices = {k:b["close"] for k,b in bars.items()}
         point = {"day": day}
         for m, book in books.items():
             target, _ = allocate(m, scores, book, last)
-            cash.execute(book, day, cash.orders(book, target), bars)
+            equity = cash.balance(book, opens)
+            overnight = equity - book["close"]
+            fills = cash.execute(book, day, cash.orders(book, target), bars)
+            after_open = cash.balance(book, opens)
+            activity[m].append((day, equity, fills))
             point[m] = cash.mark(book, day, prices)
+            closes[m].append((day, book["close"]))
+            pnl[m].append((overnight, book["close"] - after_open, book["close"] - book["prior"]))
         curve.append(point)
         if t+2 < n:
-            for k,s in scores.items():
-                realized = (series[k][t+2]["open"]/bars[k]["open"]-1)*10000
-                errors.append({key:(realized-s[key])**2 for key in ("mean","score","shrink")})
-    base = math.fsum(x["mean"] for x in errors)
-    validation = {key:round(100*(1-math.fsum(x[key] for x in errors)/base), 4) if base else None
-                  for key in ("score","shrink")}
+            # 第二次开盘才可核验收益，跨段标签归入下一段。
+            window = error_windows[(t+2 - (first+1)) // 60]
+            realized = [(series[k][t+2]["open"]/bars[k]["open"]-1)*10000 for k in scores]
+            errors = [{key:(r-s[key])**2 for key in ("mean","score","shrink")}
+                      for s, r in zip(scores.values(), realized)]
+            window.append((errors, _rank_ic(scores.values(), realized)))
+    validation = _validation([x for group in error_windows for x in group])
+    validation["reality_check"] = _reality_check(closes)
+    validation["windows"] = [
+        dict(start=curve[i]["day"], end=curve[i+59]["day"], **_validation(group))
+        for i, group in zip(range(0, DAYS, 60), error_windows)]
     results = {}
     for m, book in books.items():
         data = cash.snapshot(book, prices, day)
         data.pop("positions")
         data["windows"] = []
+        data["first_day_activity"] = _activity(activity[m][:1])
+        data["activity_windows"] = []
+        data["pnl_windows"] = []
+        data["es95"] = _es95(closes[m], cash.START)
+        data["es95_windows"] = []
+        data["drawdown_to_date"] = []
         for i in range(0, DAYS, 60):
+            previous = closes[m][i-1][1] if i else cash.START
+            data["es95_windows"].append(_es95(closes[m][i:i+60], previous))
+            data["drawdown_to_date"].append(dict(as_of=curve[i+59]["day"],
+                                                 episode=_max_drawdown(closes[m][:i+60])))
+            data["activity_windows"].append(_activity(activity[m][i:i+60]))
+            overnight, intraday, net = map(sum, zip(*pnl[m][i:i+60]))
+            data["pnl_windows"].append(dict(start=curve[i]["day"], end=curve[i+59]["day"],
+                                            overnight_usd=overnight/100, intraday_usd=intraday/100,
+                                            net_usd=net/100))
             current = curve[i+59][m]
             prev = curve[i-1][m] if i else 0
             data["windows"].append(round(100*((100+current)/(100+prev)-1), 3))
         results[m] = data
     return dict(start=curve[0]["day"], end=curve[-1]["day"], days=DAYS, metrics=results,
-                validation=dict(**validation, count=len(errors)), curve=curve)
+                validation=validation, curve=curve)

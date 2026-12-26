@@ -1,6 +1,7 @@
 """截断重算、风险预算、历史隔离及模拟账本恢复。"""
 from copy import deepcopy
 from datetime import datetime, timedelta
+import math
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -77,15 +78,267 @@ class ResearchTests(unittest.TestCase):
         asset["finance"]["observed"]=OPEN.isoformat()
         self.assertRaises(ValueError,decide)
 
+    def test_activity_counts_only_filled_shares_and_includes_idle_days(self):
+        book=ledger.new()
+        days=[]
+        for day,price,target in [(DAY,100,1200),(NEXT,110,0)]:
+            bars={"SPY":dict(date=day,open=price,volume=1,source="synthetic")}
+            equity=ledger.balance(book,{"SPY":price})
+            fills=ledger.execute(book,day,ledger.orders(book,{"SPY":target}),bars)
+            days.append((day,equity,fills))
+        # 首日仅能买 999 股，卖出前资产含剩余现金和隔夜涨幅。
+        days.append((model.cal.shift(NEXT),ledger.balance(book,{}),[]))
+        report=model._activity(days)
+        self.assertEqual((report["buy_usd"],report["sell_usd"]),(99900,109890))
+        self.assertEqual((report["buy_fees_usd"],report["sell_fees_usd"]),(49.95,54.95))
+        self.assertEqual(report["daily_turnover_pct"],round(100*(.999+109890/109940.05)/3,6))
+
+    def test_activity_uses_prior_close_and_ignores_future_prices(self):
+        data=deepcopy(self.raw)
+        rows=data["SPY"]
+        rows[-241]["close"]=100
+        rows[-240]["open"]=90
+        with patch.object(model,"signals",return_value={}), patch.object(model,"HISTORY",{"SPY":"SPY"}):
+            before=model.replay(data)["metrics"]["SPY"]
+            rows[-240]["close"]=105
+            rows[-180]["open"]=120
+            after=model.replay(data)["metrics"]["SPY"]
+        self.assertEqual(before["first_day_activity"]["buy_usd"],999*90)
+        self.assertEqual(before["first_day_activity"],after["first_day_activity"])
+        self.assertEqual(before["activity_windows"][0],after["activity_windows"][0])
+        self.assertEqual(before["activity_windows"][0]["daily_turnover_pct"],89.91/60)
+
+    def test_tail_loss_ranks_percentages_and_preserves_gains(self):
+        values=[10000, 9900, 9801, 98010, 97520]+[97520]*55
+        closes=list(enumerate(values))
+        # 最后的 490 美分损失占比最小，前两次并列的 1% 损失均计入。
+        self.assertEqual(model._es95(closes,10000)["loss_pct"],round((2+49000/98010)/3,6))
+        rising=[(i,10000+i) for i in range(1,61)]
+        self.assertLess(model._es95(rising,10000)["loss_pct"],0)
+
+    def test_tail_loss_uses_net_closes_and_keeps_window_cutoff(self):
+        data=deepcopy(self.raw)
+        rows=data["SPY"][-240:]
+        data["SPY"][-241]["close"]=100
+        for row in rows:
+            row.update(open=100,close=100,high=100,low=80)
+        with patch.object(model,"signals",return_value={}), patch.object(model,"HISTORY",{"SPY":"SPY"}):
+            flat=model.replay(data)["metrics"]["SPY"]
+            for row in rows[60:]:
+                row.update(open=80,close=80)
+            changed=model.replay(data)["metrics"]["SPY"]
+        # 首日买入 999 股，费用 49.95 美元。其余平盘日也参加排序。
+        first=flat["es95_windows"][0]
+        self.assertEqual(first["loss_pct"],round(100*49.95/100000/3,6))
+        self.assertEqual(changed["es95_windows"][0],first)
+        second=changed["es95_windows"][1]
+        self.assertEqual((second["start"],second["end"],second["tail_days"]),
+                         (rows[60]["date"],rows[119]["date"],3))
+        gap=999*20/(100000-49.95)
+        self.assertEqual(second["loss_pct"],round(100*gap/3,6))
+        self.assertEqual(changed["es95"]["tail_days"],12)
+        self.assertEqual(changed["es95"]["loss_pct"],round(100*(gap+49.95/100000)/12,6))
+
+    def test_pnl_follows_filled_positions_across_window_boundary(self):
+        data=deepcopy(self.raw)
+        rows=data["SPY"][-240:]
+        for row in rows:
+            row.update(open=100,close=100,high=120,low=80)
+        rows[59]["close"]=105
+        rows[60].update(open=110,close=85)
+
+        def windows():
+            # 第一段末日超额申购，第二段首日清仓。其后只发生资金结算。
+            plans=[({}, {}) for _ in rows]
+            plans[59]=({"SPY":1200}, {})
+            with patch.object(model,"signals",return_value={}), patch.object(model,"allocate",side_effect=plans), \
+                    patch.object(model,"HISTORY",{"SPY":"SPY"}):
+                return model.replay(data)["metrics"]["SPY"]["pnl_windows"]
+
+        first,second,*rest=windows()
+        # 实买 999 股，每股日内和隔夜各赚 5 美元，卖出后的下跌不计。
+        self.assertEqual((first["overnight_usd"],first["intraday_usd"],first["net_usd"]),
+                         (0,4995,4945.05))
+        self.assertEqual((second["overnight_usd"],second["intraday_usd"],second["net_usd"]),
+                         (4995,0,4940.05))
+        self.assertTrue(all(w["net_usd"]==0 for w in rest))
+        rows[60].update(open=90,close=115)
+        changed=windows()
+        self.assertEqual(changed[0],first)
+        self.assertEqual(changed[1]["overnight_usd"],-14985)
+
+    def test_drawdown_ties_and_later_deeper_loss(self):
+        start=ledger.START
+        path=[("a",start),("b",start)]
+        self.assertIsNone(model._max_drawdown(path))
+        path.extend([("c",start-1),("d",start-1),("e",start),("f",start-1)])
+        episode=model._max_drawdown(path)
+        self.assertEqual((episode["peak"],episode["trough"],episode["recovered"]),("b","c","e"))
+        self.assertEqual(episode["underwater_days"],2)
+        path.append(("g",start-2))
+        self.assertEqual(model._max_drawdown(path)["trough"],"g")
+
+    def test_drawdown_cutoff_includes_fees_and_waits_for_recovery(self):
+        data=deepcopy(self.raw)
+        rows=data["SPY"][-241:]
+        for row in rows:
+            row.update(open=100,close=100,high=102,low=99)
+        with patch.object(model,"signals",return_value={}), patch.object(model,"HISTORY",{"SPY":"SPY"}):
+            flat=model.replay(data)["metrics"]["SPY"]
+            for row in rows[61:]:
+                row["close"]=101
+            changed=model.replay(data)["metrics"]["SPY"]
+        first=flat["drawdown_to_date"][0]
+        self.assertEqual(first,changed["drawdown_to_date"][0])
+        self.assertEqual(first["as_of"],rows[60]["date"])
+        after_fee=ledger.START-ledger.cost(999*10000)
+        self.assertEqual(first["episode"],dict(peak=None,trough=rows[1]["date"],recovered=None,
+                                              underwater_days=60,depth_pct=round(100*(1-after_fee/ledger.START),4)))
+        self.assertEqual(flat["drawdown_to_date"][-1]["episode"]["underwater_days"],240)
+        second=changed["drawdown_to_date"][1]["episode"]
+        self.assertEqual(second,dict(first["episode"],recovered=rows[61]["date"]))
+
+    def test_validation_waits_for_second_open_across_windows(self):
+        data=deepcopy(self.raw)
+        symbol=next(iter(POOL))
+        rows=data[symbol][-240:]
+        for row in rows:
+            row.update(open=100,close=100,high=102,low=99)
+
+        def forecast(series,t,cache):
+            # 仅在第 59 个执行日收盘预测一次非零收益。
+            bp=100 if series[symbol][t]["date"]==rows[58]["date"] else 0
+            return {symbol:dict(mean=0,score=bp,shrink=bp/2)}
+
+        with patch.object(model,"signals",side_effect=forecast), patch.object(model,"HISTORY",{"SPY":"SPY"}):
+            flat=model.replay(data)
+            for row in rows[60:]:
+                row["open"]=101
+            changed=model.replay(data)
+        windows=changed["validation"]["windows"]
+        self.assertEqual([w["count"] for w in windows],[59,60,60,60])
+        self.assertEqual(windows[0],flat["validation"]["windows"][0])
+        self.assertIsNone(windows[0]["score"])
+        self.assertEqual((windows[1]["start"],windows[1]["end"]),(rows[60]["date"],rows[119]["date"]))
+        self.assertEqual((windows[1]["score"],windows[1]["shrink"]),(100,75))
+        self.assertEqual(changed["validation"]["shrink"],75)
+        self.assertEqual(changed["metrics"],flat["metrics"])
+
+    def test_rank_ic_uses_daily_pairs_and_second_open_cutoff(self):
+        data = deepcopy(self.raw)
+        keys = list(POOL)[:3]
+        first = len(data["SPY"]) - model.DAYS
+        for j, k in enumerate(keys):
+            for i, row in enumerate(data[k][first:]):
+                row.update(open=100 if i < 59 else 100+j, close=100, low=95, high=105)
+
+        def forecast(series, t, cache):
+            # 仅第 59 日收盘的收缩预测有区分度，收益在第 61 日开盘揭晓。
+            return {k: dict(mean=0, score=j, shrink=-j if t == first+58 else 0)
+                    for j, k in enumerate(keys)}
+
+        with patch.object(model, "signals", side_effect=forecast), patch.object(model, "HISTORY", {"SPY":"SPY"}):
+            before = model.replay(data)
+            for k in keys:
+                for row in data[k][first+60:]:
+                    row["open"] = 100
+            after = model.replay(data)
+        a, b = after["validation"]["windows"][:2]
+        self.assertEqual(a, before["validation"]["windows"][0])
+        self.assertEqual(a["rank_ic"]["score"], dict(ic=1, ic_days=1))
+        self.assertEqual(a["rank_ic"]["shrink"], dict(ic=None, ic_days=0))
+        self.assertEqual(b["rank_ic"]["score"], dict(ic=-1, ic_days=1))
+        self.assertEqual(after["validation"]["rank_ic"]["score"], dict(ic=0, ic_days=2))
+        self.assertEqual(after["validation"]["rank_ic"]["shrink"], dict(ic=1, ic_days=1))
+        self.assertEqual(before["metrics"], after["metrics"])
+
+    def test_rank_ic_uses_average_ranks_for_ties(self):
+        scores = [dict(score=x, shrink=0) for x in (10, 10, 30)]
+        daily = model._rank_ic(scores, [1, 2, 3])
+        self.assertAlmostEqual(daily["score"], math.sqrt(3)/2)
+        self.assertIsNone(daily["shrink"])
+
+    def test_stationary_blocks_wrap_and_restart(self):
+        with patch.object(model, "Random") as factory:
+            rng = factory.return_value
+            rng.randrange.side_effect = [3, 1]
+            rng.random.side_effect = [.9, .05, .3]
+            self.assertEqual(list(model._stationary_indices(4, rng)), [3, 0, 1, 2])
+
+    def test_reality_check_centers_each_method_before_taking_max(self):
+        flat = [(DAY, ledger.START), (NEXT, ledger.START)]
+        closes = {k: flat for k in ("ridge", *model.TESTS)}
+        self.assertEqual(model._reality_check(closes)["p_value"], 1)
+        closes["buffer"] = [(DAY, 11000000), (NEXT, 10100000)]
+        closes["trend"] = [(DAY, 9000000), (NEXT, 9900000)]
+        # 重抽首日时缓冲法超出观测值，重抽次日时趋势法超出。
+        # 按原顺序抽两日时各方法中心化后均为零。
+        draws = [[0, 0], [1, 1]] + [[0, 1]]*498
+        with patch.object(model, "_stationary_indices", side_effect=draws):
+            check = model._reality_check(closes)
+        self.assertEqual(check["p_value"], 3/501)
+        self.assertAlmostEqual(check["mean_log_excess_bp"]["buffer"], math.log(1.01)*5000, places=5)
+        closes["trend"] = flat[::-1]
+        self.assertRaises(ValueError, model._reality_check, closes)
+
+    def test_reality_check_uses_net_books_through_cutoff(self):
+        data = deepcopy(self.raw)
+        for row in data["AAPL"]:
+            row.update(open=100, close=100, low=99, high=101)
+        methods = {k:k for k in ("ridge", *model.TESTS)}
+
+        def target(method, scores, book, prices):
+            return ({"AAPL": 200} if method == "buffer" else {}), {}
+
+        with patch.object(model, "signals", return_value={}), patch.object(model, "allocate", target), \
+                patch.object(model, "HISTORY", methods):
+            before = model.replay(model.panel(data, DAY))["validation"]["reality_check"]
+            data["AAPL"].append(dict(date=NEXT, open=120, close=130))
+            after = model.replay(model.panel(data, DAY))["validation"]["reality_check"]
+        self.assertEqual(before, after)
+        self.assertEqual((before["as_of"], before["days"]), (DAY, 240))
+        # 全期价格不变，只有首日买入 200 股的 10 美元费用。
+        expected = math.log(99990/100000)*10000/240
+        self.assertAlmostEqual(before["mean_log_excess_bp"]["buffer"], expected, places=5)
+
     def test_history_uses_only_price_controls_and_open_prices(self):
         result=model.replay(self.raw)
+        check=result["validation"]["reality_check"]
+        self.assertEqual(set(check["mean_log_excess_bp"]),set(model.TESTS))
+        for key, bp in check["mean_log_excess_bp"].items():
+            ratio=result["metrics"][key]["total"]/result["metrics"]["ridge"]["total"]
+            self.assertAlmostEqual(bp, math.log(ratio)*10000/240, places=5)
         self.assertEqual(result["days"],240)
         self.assertNotIn("rivals",result["metrics"])
         self.assertEqual(result["validation"]["count"],239*len(POOL))
+        self.assertEqual([w["count"] for w in result["validation"]["windows"]],
+                         [n*len(POOL) for n in (59,60,60,60)])
         self.assertEqual(result["metrics"]["equal"]["trades"],12)
         self.assertEqual(result["metrics"]["QQQ"]["trades"],1)
         for k,m in result["metrics"].items():
+            self.assertEqual([w["as_of"] for w in m["drawdown_to_date"]],
+                             [w["end"] for w in m["activity_windows"]])
+            episode=m["drawdown_to_date"][-1]["episode"]
+            self.assertEqual(episode["depth_pct"] if episode else 0,m["drawdown_pct"])
             self.assertEqual(len(m["windows"]),4)
+            windows=m["activity_windows"]
+            self.assertEqual(len(windows),4)
+            self.assertEqual(len(m["pnl_windows"]),4)
+            total=ledger.START
+            for i,w in enumerate(windows):
+                pnl=m["pnl_windows"][i]
+                self.assertEqual((pnl["start"],pnl["end"]),(w["start"],w["end"]))
+                net=ledger.cents(pnl["overnight_usd"])+ledger.cents(pnl["intraday_usd"])
+                net-=ledger.cents(w["buy_fees_usd"])+ledger.cents(w["sell_fees_usd"])
+                self.assertEqual(net,ledger.cents(pnl["net_usd"]))
+                total+=net
+                self.assertEqual((w["start"],w["end"],w["days"]),
+                                 (result["curve"][60*i]["day"],result["curve"][60*i+59]["day"],60))
+            self.assertEqual(total,ledger.cents(m["total"]))
+            self.assertEqual(sum(ledger.cents(w[key]) for w in windows
+                                 for key in ("buy_fees_usd","sell_fees_usd")),ledger.cents(m["costs"]))
+            if k in ("equal","QQQ","SPY"):
+                self.assertTrue(all(w["daily_turnover_pct"]==0 for w in windows[1:]))
             self.assertAlmostEqual(result["curve"][-1][k],m["net_pct"],places=3)
         # 从首日开盘、冻结股数及示例费用独立复算 ETF 的期末美元余额。
         rows=self.raw["SPY"]
