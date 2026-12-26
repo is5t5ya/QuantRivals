@@ -108,6 +108,37 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(before["activity_windows"][0],after["activity_windows"][0])
         self.assertEqual(before["activity_windows"][0]["daily_turnover_pct"],89.91/60)
 
+    def test_tail_loss_ranks_percentages_and_preserves_gains(self):
+        values=[10000, 9900, 9801, 98010, 97520]+[97520]*55
+        closes=list(enumerate(values))
+        # 最后的 490 美分损失占比最小，前两次并列的 1% 损失均计入。
+        self.assertEqual(model._es95(closes,10000)["loss_pct"],round((2+49000/98010)/3,6))
+        rising=[(i,10000+i) for i in range(1,61)]
+        self.assertLess(model._es95(rising,10000)["loss_pct"],0)
+
+    def test_tail_loss_uses_net_closes_and_keeps_window_cutoff(self):
+        data=deepcopy(self.raw)
+        rows=data["SPY"][-240:]
+        data["SPY"][-241]["close"]=100
+        for row in rows:
+            row.update(open=100,close=100,high=100,low=80)
+        with patch.object(model,"signals",return_value={}), patch.object(model,"HISTORY",{"SPY":"SPY"}):
+            flat=model.replay(data)["metrics"]["SPY"]
+            for row in rows[60:]:
+                row.update(open=80,close=80)
+            changed=model.replay(data)["metrics"]["SPY"]
+        # 首日买入 999 股，费用 49.95 美元。其余平盘日也参加排序。
+        first=flat["es95_windows"][0]
+        self.assertEqual(first["loss_pct"],round(100*49.95/100000/3,6))
+        self.assertEqual(changed["es95_windows"][0],first)
+        second=changed["es95_windows"][1]
+        self.assertEqual((second["start"],second["end"],second["tail_days"]),
+                         (rows[60]["date"],rows[119]["date"],3))
+        gap=999*20/(100000-49.95)
+        self.assertEqual(second["loss_pct"],round(100*gap/3,6))
+        self.assertEqual(changed["es95"]["tail_days"],12)
+        self.assertEqual(changed["es95"]["loss_pct"],round(100*(gap+49.95/100000)/12,6))
+
     def test_pnl_follows_filled_positions_across_window_boundary(self):
         data=deepcopy(self.raw)
         rows=data["SPY"][-240:]

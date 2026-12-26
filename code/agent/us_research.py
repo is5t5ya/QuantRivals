@@ -223,6 +223,20 @@ def _validation(days):
     return dict(**result, count=len(errors), rank_ic=rank_ic)
 
 
+def _es95(closes, previous):
+    """参考 Bongaerts、Kang、van Dijk（2020）《Conditional Volatility Targeting》表 1。
+    对完整的 60 日分段或 240 日全期，取最差 5% 扣费日收益的相反数均值。
+    """
+    losses = []
+    for _, value in closes:
+        losses.append((previous - value) / previous)
+        previous = value
+    tail_days = len(losses) // 20
+    worst = sorted(losses, reverse=True)[:tail_days]
+    return dict(start=closes[0][0], end=closes[-1][0], tail_days=tail_days,
+                loss_pct=round(100 * math.fsum(worst) / tail_days, 6))
+
+
 def _max_drawdown(closes):
     """截至最后一次收盘的最深回撤。初始资金对应的峰值没有交易日期。"""
     peak, peak_index = cash.START, -1
@@ -337,8 +351,12 @@ def replay(series):
         data["first_day_activity"] = _activity(activity[m][:1])
         data["activity_windows"] = []
         data["pnl_windows"] = []
+        data["es95"] = _es95(closes[m], cash.START)
+        data["es95_windows"] = []
         data["drawdown_to_date"] = []
         for i in range(0, DAYS, 60):
+            previous = closes[m][i-1][1] if i else cash.START
+            data["es95_windows"].append(_es95(closes[m][i:i+60], previous))
             data["drawdown_to_date"].append(dict(as_of=curve[i+59]["day"],
                                                  episode=_max_drawdown(closes[m][:i+60])))
             data["activity_windows"].append(_activity(activity[m][i:i+60]))
