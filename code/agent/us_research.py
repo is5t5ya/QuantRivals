@@ -197,6 +197,30 @@ def _activity(days):
                 daily_turnover_pct=round(100 * math.fsum(turnover) / len(days), 6))
 
 
+def _shortfall(fills, last, prices):
+    """按美分比较冻结净委托与实际成交，未成交余量只估到执行日收盘。
+    参考 Larry Harris（2015）《Trading and Electronic Markets:
+    What Investment Professionals Need to Know》第 32–34 页。
+    """
+    gap = unfilled = fees = 0
+    for fill in fills:
+        k = fill["code"]
+        sign = 1 if fill["side"] == "buy" else -1
+        decision = cash.cents(last[k])
+        gap += sign * fill["filled"] * (cash.cents(fill["price"]) - decision)
+        remainder = fill["qty"] - fill["filled"]
+        unfilled += sign * remainder * (cash.cents(prices[k]) - decision)
+        fees += cash.cents(fill["fee"])
+    return gap, unfilled, fees
+
+
+def _shortfall_report(days):
+    gap, unfilled, fees = map(sum, zip(*(values for _, values in days)))
+    return dict(start=days[0][0], end=days[-1][0], gap_usd=gap/100,
+                unfilled_usd=unfilled/100, fees_usd=fees/100,
+                total_usd=(gap+unfilled+fees)/100)
+
+
 def _rank_ic(scores, realized):
     """Chen 等（2026）《Trained, Frozen, or Absent: Identifying What a Quantum
     Layer Contributes to Cross-Sectional Equity Ranking》5.5 节的同日秩相关。
@@ -308,6 +332,7 @@ def replay(series):
     first = n-DAYS-1
     books = {m:cash.new() for m in HISTORY}
     activity = {m:[] for m in books}
+    shortfalls = {m:[] for m in books}
     pnl = {m:[] for m in books}
     closes = {m:[] for m in books}
     cache, curve = {}, []
@@ -328,6 +353,7 @@ def replay(series):
             after_open = cash.balance(book, opens)
             activity[m].append((day, equity, fills))
             point[m] = cash.mark(book, day, prices)
+            shortfalls[m].append((day, _shortfall(fills, last, prices)))
             closes[m].append((day, book["close"]))
             pnl[m].append((overnight, book["close"] - after_open, book["close"] - book["prior"]))
         curve.append(point)
@@ -350,6 +376,8 @@ def replay(series):
         data["windows"] = []
         data["first_day_activity"] = _activity(activity[m][:1])
         data["activity_windows"] = []
+        data["shortfall"] = _shortfall_report(shortfalls[m])
+        data["shortfall_windows"] = []
         data["pnl_windows"] = []
         data["es95"] = _es95(closes[m], cash.START)
         data["es95_windows"] = []
@@ -360,6 +388,7 @@ def replay(series):
             data["drawdown_to_date"].append(dict(as_of=curve[i+59]["day"],
                                                  episode=_max_drawdown(closes[m][:i+60])))
             data["activity_windows"].append(_activity(activity[m][i:i+60]))
+            data["shortfall_windows"].append(_shortfall_report(shortfalls[m][i:i+60]))
             overnight, intraday, net = map(sum, zip(*pnl[m][i:i+60]))
             data["pnl_windows"].append(dict(start=curve[i]["day"], end=curve[i+59]["day"],
                                             overnight_usd=overnight/100, intraday_usd=intraday/100,

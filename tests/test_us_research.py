@@ -108,6 +108,62 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(before["activity_windows"][0],after["activity_windows"][0])
         self.assertEqual(before["activity_windows"][0]["daily_turnover_pct"],89.91/60)
 
+    def test_shortfall_uses_frozen_order_and_marks_remainder_once(self):
+        data=deepcopy(self.raw)
+        rows=data["SPY"][-241:]
+        for row in rows:
+            row.update(open=100,close=100,high=120,low=80)
+        rows[1].update(open=110,close=115)
+        for row in rows[2:]:
+            row.update(open=115,close=115)
+
+        def report():
+            with patch.object(model,"signals",return_value={}), patch.object(model,"HISTORY",{"SPY":"SPY"}):
+                return model.replay(data)["metrics"]["SPY"]
+
+        result=report()
+        first,*rest=result["shortfall_windows"]
+        # 信号收盘锁定 999 股，跳空后只能买 908 股。纸面盈利减实际净盈利。
+        self.assertEqual(first["gap_usd"],908*10)
+        self.assertEqual(first["unfilled_usd"],91*15)
+        self.assertEqual(first["fees_usd"],49.94)
+        self.assertEqual(ledger.cents(first["total_usd"]),
+                         999*1500-ledger.cents(result["pnl_windows"][0]["net_usd"]))
+        self.assertTrue(all(w["total_usd"]==0 for w in rest))
+        rows[1]["close"]=95
+        changed=report()["shortfall_windows"][0]
+        self.assertEqual(changed["unfilled_usd"],-91*5)
+        self.assertEqual(changed["gap_usd"],first["gap_usd"])
+        self.assertEqual(changed["fees_usd"],first["fees_usd"])
+
+    def test_shortfall_sale_and_unsettled_cash_across_windows(self):
+        data=deepcopy(self.raw)
+        for k in ("SPY","QQQ"):
+            for row in data[k][-241:]:
+                row.update(open=100,close=100,high=120,low=80)
+        rows=data["SPY"][-240:]
+        rows[60]["open"]=110
+        data["QQQ"][-180]["close"]=105
+
+        def report():
+            plans=[({"SPY":999}, {})]*60 + [({"QQQ":1}, {})] + [({}, {})]*179
+            with patch.object(model,"signals",return_value={}), patch.object(model,"allocate",side_effect=plans), \
+                    patch.object(model,"HISTORY",{"SPY":"SPY"}):
+                return model.replay(data)["metrics"]["SPY"]
+
+        result=report()
+        first,second,*rest=result["shortfall_windows"]
+        self.assertEqual(first["total_usd"],49.95)
+        # 卖出款未结算，剩余 50.05 美元无法买入一股，次日不补单。
+        self.assertEqual(second,dict(start=rows[60]["date"],end=rows[119]["date"],
+                                     gap_usd=-9990,unfilled_usd=5,fees_usd=54.95,total_usd=-9930.05))
+        self.assertEqual(result["shortfall"]["fees_usd"],result["costs"])
+        self.assertEqual(result["shortfall"]["total_usd"],-9880.10)
+        rows[60]["open"]=90
+        changed=report()["shortfall_windows"]
+        self.assertEqual(changed[0],first)
+        self.assertEqual(changed[1]["gap_usd"],9990)
+
     def test_tail_loss_ranks_percentages_and_preserves_gains(self):
         values=[10000, 9900, 9801, 98010, 97520]+[97520]*55
         closes=list(enumerate(values))
