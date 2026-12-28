@@ -197,6 +197,25 @@ def _activity(days):
                 daily_turnover_pct=round(100 * math.fsum(turnover) / len(days), 6))
 
 
+def _position_costs(days):
+    """参考 Novy-Marx 和 Velikov（2016）《A Taxonomy of Anomalies and Their
+    Trading Costs》第 5 节。按成交前后是否持有，区分进出持仓和续持调仓。
+    """
+    groups = {key: dict(trades=0, amount=0, fees=0) for key in ("entry", "exit", "resize")}
+    for before, after, fills in days:
+        for fill in fills:
+            if not fill["filled"]:
+                continue
+            k = fill["code"]
+            key = "entry" if k not in before else "exit" if k not in after else "resize"
+            group = groups[key]
+            group["trades"] += 1
+            group["amount"] += fill["filled"] * cash.cents(fill["price"])
+            group["fees"] += cash.cents(fill["fee"])
+    return {key: dict(trades=g["trades"], amount_usd=g["amount"]/100, fees_usd=g["fees"]/100)
+            for key, g in groups.items()}
+
+
 def _shortfall(fills, last, prices):
     """按美分比较冻结净委托与实际成交，未成交余量只估到执行日收盘。
     参考 Larry Harris（2015）《Trading and Electronic Markets:
@@ -332,6 +351,7 @@ def replay(series):
     first = n-DAYS-1
     books = {m:cash.new() for m in HISTORY}
     activity = {m:[] for m in books}
+    transitions = {m:[] for m in books}
     shortfalls = {m:[] for m in books}
     pnl = {m:[] for m in books}
     closes = {m:[] for m in books}
@@ -349,7 +369,9 @@ def replay(series):
             target, _ = allocate(m, scores, book, last)
             equity = cash.balance(book, opens)
             overnight = equity - book["close"]
+            before = set(book["positions"])
             fills = cash.execute(book, day, cash.orders(book, target), bars)
+            transitions[m].append((before, set(book["positions"]), fills))
             after_open = cash.balance(book, opens)
             activity[m].append((day, equity, fills))
             point[m] = cash.mark(book, day, prices)
@@ -376,6 +398,7 @@ def replay(series):
         data["windows"] = []
         data["first_day_activity"] = _activity(activity[m][:1])
         data["activity_windows"] = []
+        data["position_costs"] = _position_costs(transitions[m])
         data["shortfall"] = _shortfall_report(shortfalls[m])
         data["shortfall_windows"] = []
         data["pnl_windows"] = []
@@ -387,7 +410,9 @@ def replay(series):
             data["es95_windows"].append(_es95(closes[m][i:i+60], previous))
             data["drawdown_to_date"].append(dict(as_of=curve[i+59]["day"],
                                                  episode=_max_drawdown(closes[m][:i+60])))
-            data["activity_windows"].append(_activity(activity[m][i:i+60]))
+            window = _activity(activity[m][i:i+60])
+            window["position_costs"] = _position_costs(transitions[m][i:i+60])
+            data["activity_windows"].append(window)
             data["shortfall_windows"].append(_shortfall_report(shortfalls[m][i:i+60]))
             overnight, intraday, net = map(sum, zip(*pnl[m][i:i+60]))
             data["pnl_windows"].append(dict(start=curve[i]["day"], end=curve[i+59]["day"],

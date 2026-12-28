@@ -104,9 +104,38 @@ class ResearchTests(unittest.TestCase):
             rows[-180]["open"]=120
             after=model.replay(data)["metrics"]["SPY"]
         self.assertEqual(before["first_day_activity"]["buy_usd"],999*90)
+        self.assertEqual(before["position_costs"]["entry"],
+                         dict(trades=1,amount_usd=999*90,fees_usd=44.96))
         self.assertEqual(before["first_day_activity"],after["first_day_activity"])
         self.assertEqual(before["activity_windows"][0],after["activity_windows"][0])
         self.assertEqual(before["activity_windows"][0]["daily_turnover_pct"],89.91/60)
+
+    def test_buffer_position_costs_follow_signal_close_and_risk_exit(self):
+        data=deepcopy(self.raw)
+        rows=data["AAPL"][-241:]
+        for row in rows:
+            row.update(open=100,close=100,low=90,high=130)
+        rows[60]["close"]=125
+
+        def signals(series,t,cache):
+            i=t-(len(series["SPY"])-241)
+            score={59:11,60:5,61:11}.get(i,0)
+            return {k:dict(score=score if k=="AAPL" else 0,mean=0,shrink=0,
+                           sector=ISSUERS[k][1],vol=5 if i==61 else 1) for k in POOL}
+
+        with patch.object(model,"signals",signals), patch.object(model,"HISTORY",{"buffer":"持仓缓冲"}):
+            result=model.replay(data)["metrics"]["buffer"]
+            rows[61]["open"]=120
+            changed=model.replay(data)["metrics"]["buffer"]
+        first,second,*_=result["activity_windows"]
+        self.assertEqual(first,changed["activity_windows"][0])
+        self.assertEqual(first["end"],rows[60]["date"])
+        self.assertEqual(first["position_costs"]["entry"],dict(trades=1,amount_usd=20000,fees_usd=10))
+        # 收盘资产 104990 美元，次日按 125 美元冻结为 167 股，随后波动超限退出。
+        costs=second["position_costs"]
+        self.assertEqual(costs["resize"],dict(trades=1,amount_usd=3300,fees_usd=1.65))
+        self.assertEqual(costs["exit"],dict(trades=1,amount_usd=16700,fees_usd=8.35))
+        self.assertEqual(changed["position_costs"]["resize"]["amount_usd"],33*120)
 
     def test_shortfall_uses_frozen_order_and_marks_remainder_once(self):
         data=deepcopy(self.raw)
@@ -154,6 +183,8 @@ class ResearchTests(unittest.TestCase):
         result=report()
         first,second,*rest=result["shortfall_windows"]
         self.assertEqual(first["total_usd"],49.95)
+        self.assertEqual(result["activity_windows"][1]["position_costs"]["entry"],
+                         dict(trades=0,amount_usd=0,fees_usd=0))
         # 卖出款未结算，剩余 50.05 美元无法买入一股，次日不补单。
         self.assertEqual(second,dict(start=rows[60]["date"],end=rows[119]["date"],
                                      gap_usd=-9990,unfilled_usd=5,fees_usd=54.95,total_usd=-9930.05))
@@ -378,6 +409,14 @@ class ResearchTests(unittest.TestCase):
             self.assertEqual(episode["depth_pct"] if episode else 0,m["drawdown_pct"])
             self.assertEqual(len(m["windows"]),4)
             windows=m["activity_windows"]
+            self.assertEqual(sum(g["trades"] for g in m["position_costs"].values()),m["trades"])
+            for key,group in m["position_costs"].items():
+                for field,value in group.items():
+                    self.assertAlmostEqual(sum(w["position_costs"][key][field] for w in windows),value)
+            for w in windows:
+                groups=w["position_costs"].values()
+                self.assertAlmostEqual(sum(g["amount_usd"] for g in groups),w["buy_usd"]+w["sell_usd"])
+                self.assertAlmostEqual(sum(g["fees_usd"] for g in groups),w["buy_fees_usd"]+w["sell_fees_usd"])
             self.assertEqual(len(windows),4)
             self.assertEqual(len(m["pnl_windows"]),4)
             total=ledger.START
