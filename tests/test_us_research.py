@@ -78,6 +78,55 @@ class ResearchTests(unittest.TestCase):
         asset["finance"]["observed"]=OPEN.isoformat()
         self.assertRaises(ValueError,decide)
 
+    def test_high_volume_rank_boundary_and_cutoff(self):
+        rows = [dict(volume=v) for v in [999] + list(range(1, 50)) + [45.5, 999]]
+        self.assertRaises(ValueError, model._high_volume, rows, 48)
+        self.assertTrue(model._high_volume(rows, 50))
+        rows[50]["volume"] = 45
+        self.assertFalse(model._high_volume(rows, 50))
+        rows[50]["volume"] = 44
+        self.assertFalse(model._high_volume(rows, 50))
+
+    def test_volume_entry_only_filters_new_positions_and_keeps_risk_exit(self):
+        data = deepcopy(self.raw)
+        rows = data["AAPL"]
+        first = len(rows) - model.DAYS - 1
+        for row in rows:
+            row.update(open=100, close=100, low=99, high=101, volume=100)
+        rows[first+1]["volume"] = 200
+        rows[first+3]["volume"] = 300
+
+        def forecast(series, t, cache):
+            return {k:dict(score=20 if k=="AAPL" else 0, mean=0, shrink=0,
+                           sector=ISSUERS[k][1], vol=5 if t==first+3 else 1) for k in POOL}
+
+        key = model.VOLUME_ENTRY_VERSION
+        self.assertNotIn(key, model.HISTORY)
+        self.assertNotIn(key, model.LIVE)
+        with patch.object(model, "signals", forecast):
+            report = model.replay_volume_entry(data, DAY)
+            rows.append(dict(date=NEXT, open=1, volume=999))
+            self.assertEqual(report, model.replay_volume_entry(data, DAY))
+            rows[first+60]["volume"] = 500
+            changed = model.replay_volume_entry(data, DAY)
+        self.assertEqual(report["version"], key)
+        self.assertEqual(set(report["metrics"]), {key, "ridge"})
+        self.assertIsNone(report["validation"]["reality_check"])
+        self.assertEqual(report["first_signal_day"], rows[first]["date"])
+        self.assertEqual(report["last_signal_day"], rows[-3]["date"])
+        self.assertEqual(report["end"], DAY)
+        self.assertEqual(report["curve"][0]["ridge"], -.01)
+        # 第一天收盘放量，第二天开盘买 200 股。扣费后预算只够 199 股，
+        # 第三天减 1 股付 0.05 美元，第四天因波动超限清仓付 9.95 美元。
+        self.assertEqual([p[key] for p in report["curve"][:4]], [0, -.01, -.01005, -.02])
+        windows = report["metrics"][key]["activity_windows"]
+        self.assertEqual((windows[0]["buy_fees_usd"], windows[0]["sell_fees_usd"]), (10, 10))
+        later = changed["metrics"][key]["activity_windows"]
+        self.assertEqual(windows[0], later[0])
+        self.assertEqual(windows[1]["buy_usd"], 0)
+        self.assertEqual(later[1]["buy_usd"], 19900)
+        self.assertEqual(report["metrics"]["ridge"], changed["metrics"]["ridge"])
+
     def test_activity_counts_only_filled_shares_and_includes_idle_days(self):
         book=ledger.new()
         days=[]

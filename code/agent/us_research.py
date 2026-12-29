@@ -345,11 +345,40 @@ def _reality_check(closes):
                 p_value=(hits+1)/(repeats+1))
 
 
+VOLUME_ENTRY_VERSION = "us-volume-entry-v1"
+
+
+def _high_volume(rows, t):
+    """Gervais、Kaniel、Mingelgrin（2001）《The High-Volume Return Premium》图 2。
+    当日成交量在近 50 日排前五，跨过第五名的并列从严排除。
+    """
+    if t < 49:
+        raise ValueError("成交量窗口不足")
+    volume = rows[t]["volume"]
+    return sum(row["volume"] >= volume for row in rows[t-49:t]) < 5
+
+
+def replay_volume_entry(series, day):
+    """仅供离线比较。以指定收盘日截断，不注册到前瞻账户或默认历史实验。"""
+    data = panel(series, day)
+    if any(not math.isfinite(row["volume"]) for k in POOL for row in data[k]):
+        raise ValueError("异常放量检验需要有限成交量")
+    result = _replay(data, ("ridge", VOLUME_ENTRY_VERSION))
+    result["version"] = VOLUME_ENTRY_VERSION
+    result["first_signal_day"] = data["SPY"][-DAYS-1]["date"]
+    result["last_signal_day"] = data["SPY"][-2]["date"]
+    return result
+
+
 def replay(series):
     """连续 240 次开盘。历史没有当时已知的财报、新闻与利率快照，禁止模拟多空评议。"""
+    return _replay(series, HISTORY)
+
+
+def _replay(series, methods):
     n = len(series["SPY"])
     first = n-DAYS-1
-    books = {m:cash.new() for m in HISTORY}
+    books = {m:cash.new() for m in methods}
     activity = {m:[] for m in books}
     transitions = {m:[] for m in books}
     shortfalls = {m:[] for m in books}
@@ -366,7 +395,13 @@ def replay(series):
         prices = {k:b["close"] for k,b in bars.items()}
         point = {"day": day}
         for m, book in books.items():
-            target, _ = allocate(m, scores, book, last)
+            if m == VOLUME_ENTRY_VERSION:
+                target, _ = allocate("ridge", scores, book, last)
+                # 只过滤新建仓，不递补。续持、调仓和退出仍由本账的纯量价目标决定。
+                target = {k:q for k,q in target.items()
+                          if k in book["positions"] or _high_volume(series[k], t)}
+            else:
+                target, _ = allocate(m, scores, book, last)
             equity = cash.balance(book, opens)
             overnight = equity - book["close"]
             before = set(book["positions"])
