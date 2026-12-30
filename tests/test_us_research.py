@@ -127,6 +127,46 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(later[1]["buy_usd"], 19900)
         self.assertEqual(report["metrics"]["ridge"], changed["metrics"]["ridge"])
 
+    def test_staggered_buys_cutoff_fees_and_daily_exits(self):
+        data = deepcopy(self.raw)
+        rows = data["AAPL"]
+        first = model.LENGTH - model.DAYS - 1
+        for row in rows:
+            row.update(open=100, close=100, low=99, high=101, volume=100)
+
+        def forecast(series, t, cache):
+            eligible = t <= first+3 or series["AAPL"][t]["volume"] > 100
+            return {k:dict(score=20 if eligible and k=="AAPL" else 0, mean=0, shrink=0,
+                           sector=ISSUERS[k][1], vol=5 if t==first+3 else 1) for k in POOL}
+
+        with patch.object(model, "signals", forecast):
+            report = model.replay_staggered_buys(data, DAY)
+            rows.append(dict(date=NEXT, open=1, volume=999))
+            self.assertEqual(report, model.replay_staggered_buys(data, DAY))
+            rows[first+60]["volume"] = 200
+            changed = model.replay_staggered_buys(data, DAY)
+
+        keys = [f"us-stagger-buy-v1-{i}" for i in range(3)]
+        self.assertEqual(report["version"], "us-stagger-buy-v1")
+        self.assertEqual(set(report["metrics"]), {"ridge", *keys})
+        self.assertTrue(set(keys).isdisjoint(model.HISTORY | model.LIVE))
+        self.assertIsNone(report["validation"]["reality_check"])
+        self.assertEqual(report["first_signal_day"], rows[first]["date"])
+        self.assertEqual(report["last_signal_day"], rows[-3]["date"])
+        self.assertEqual(report["end"], DAY)
+        # 买入 200 股付 10 美元，次日预算下调一股。第四次开盘全部因风险退出。
+        expected = [[-.01, -.01005, -.01005, -.02], [0, -.01, -.01005, -.02],
+                    [0, 0, -.01, -.02]]
+        self.assertEqual(changed["curve"][:60], report["curve"][:60])
+        for i, key in enumerate(keys):
+            self.assertEqual([p[key] for p in report["curve"][:4]], expected[i])
+            windows = changed["metrics"][key]["activity_windows"]
+            self.assertEqual(windows[0], report["metrics"][key]["activity_windows"][0])
+            self.assertEqual((windows[0]["buy_fees_usd"], windows[0]["sell_fees_usd"]), (10, 10))
+            # 首段末收盘的一日信号仅允许第零组在次段首日买入，不补单。
+            self.assertEqual(windows[1]["buy_usd"], 19900 if i==0 else 0)
+            self.assertEqual(windows[1]["sell_fees_usd"], 9.95 if i==0 else 0)
+
     def test_activity_counts_only_filled_shares_and_includes_idle_days(self):
         book=ledger.new()
         days=[]

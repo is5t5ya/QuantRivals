@@ -346,6 +346,22 @@ def _reality_check(closes):
 
 
 VOLUME_ENTRY_VERSION = "us-volume-entry-v1"
+STAGGER_VERSION = "us-stagger-buy-v1"
+STAGGER_PHASES = {f"{STAGGER_VERSION}-{i}": i for i in range(3)}
+
+
+def replay_staggered_buys(series, day):
+    """错峰买入敏感性检验，各起点独立记账，不合并持仓或挑选赢家。
+
+    参考 Novy-Marx 和 Velikov（2014）《A Taxonomy of Anomalies and
+    their Trading Costs》表 7。将月度轮换改为交易日轮换，仅限制买入。
+    """
+    data = panel(series, day)
+    result = _replay(data, ("ridge", *STAGGER_PHASES))
+    result["version"] = STAGGER_VERSION
+    result["first_signal_day"] = data["SPY"][-DAYS-1]["date"]
+    result["last_signal_day"] = data["SPY"][-2]["date"]
+    return result
 
 
 def _high_volume(rows, t):
@@ -395,7 +411,13 @@ def _replay(series, methods):
         prices = {k:b["close"] for k,b in bars.items()}
         point = {"day": day}
         for m, book in books.items():
-            if m == VOLUME_ENTRY_VERSION:
+            if m in STAGGER_PHASES:
+                target, _ = allocate("ridge", scores, book, last)
+                # 非买入日只可减仓或退出。未买入的目标不顺延。
+                if (t-first) % 3 != STAGGER_PHASES[m]:
+                    held = book["positions"]
+                    target = {k:min(q, held[k]["qty"]) for k,q in target.items() if k in held}
+            elif m == VOLUME_ENTRY_VERSION:
                 target, _ = allocate("ridge", scores, book, last)
                 # 只过滤新建仓，不递补。续持、调仓和退出仍由本账的纯量价目标决定。
                 target = {k:q for k,q in target.items()
