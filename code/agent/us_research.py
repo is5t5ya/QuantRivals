@@ -346,8 +346,43 @@ def _reality_check(closes):
 
 
 VOLUME_ENTRY_VERSION = "us-volume-entry-v1"
+MSFE_VERSION = "us-inverse-msfe-v1"
 STAGGER_VERSION = "us-stagger-buy-v1"
 STAGGER_PHASES = {f"{STAGGER_VERSION}-{i}": i for i in range(3)}
+
+
+def replay_inverse_msfe(series, day):
+    """独立比较历史误差倒数加权、固定等权和纯量价。"""
+    data = panel(series, day)
+    result = _replay(data, ("ridge", "ensemble", MSFE_VERSION))
+    result["version"] = MSFE_VERSION
+    result["first_signal_day"] = data["SPY"][-DAYS-1]["date"]
+    result["last_signal_day"] = data["SPY"][-2]["date"]
+    return result
+
+
+def _msfe_scores(series, t, scores, pending, losses):
+    """Stock 和 Watson（2004）《Combination forecasts of output growth in a
+    seven-country data set》式（4），不折扣。只在第二次开盘后更新逐股误差。
+    """
+    matured = pending.pop(t-2, {})
+    pending[t] = scores
+    combined, weights = {}, {}
+    for k, s in scores.items():
+        mean_loss, ridge_loss = losses.get(k, (0., 0.))
+        if k in matured:
+            rows = series[k]
+            realized = (rows[t]["open"]/rows[t-1]["open"]-1)*10000
+            mean_loss += (realized-matured[k]["mean"])**2
+            ridge_loss += (realized-matured[k]["score"])**2
+            losses[k] = mean_loss, ridge_loss
+        # 同股两个模型样本数相同，约去公因子，单边零误差时也无需除零。
+        total = mean_loss + ridge_loss
+        weight = mean_loss / total if total else .5
+        weights[k] = weight
+        value = round((1-weight)*s["mean"] + weight*s["score"], 2) if total else s["ensemble"]
+        combined[k] = dict(s, score=value)
+    return combined, weights
 
 
 def replay_staggered_buys(series, day):
@@ -401,6 +436,7 @@ def _replay(series, methods):
     pnl = {m:[] for m in books}
     closes = {m:[] for m in books}
     cache, curve = {}, []
+    pending, losses, weight_history = {}, {}, []
     error_windows = [[] for _ in range(0, DAYS, 60)]
     for t in range(first, n-1):
         scores = signals(series, t, cache)
@@ -411,7 +447,11 @@ def _replay(series, methods):
         prices = {k:b["close"] for k,b in bars.items()}
         point = {"day": day}
         for m, book in books.items():
-            if m in STAGGER_PHASES:
+            if m == MSFE_VERSION:
+                combined, weights = _msfe_scores(series, t, scores, pending, losses)
+                weight_history.append(dict(signal_day=series["SPY"][t]["date"], ridge=weights))
+                target, _ = allocate("ridge", combined, book, last)
+            elif m in STAGGER_PHASES:
                 target, _ = allocate("ridge", scores, book, last)
                 # 非买入日只可减仓或退出。未买入的目标不顺延。
                 if (t-first) % 3 != STAGGER_PHASES[m]:
@@ -451,6 +491,8 @@ def _replay(series, methods):
     results = {}
     for m, book in books.items():
         data = cash.snapshot(book, prices, day)
+        if m == MSFE_VERSION:
+            data["weights"] = weight_history
         data.pop("positions")
         data["windows"] = []
         data["first_day_activity"] = _activity(activity[m][:1])

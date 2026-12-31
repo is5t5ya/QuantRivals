@@ -78,6 +78,62 @@ class ResearchTests(unittest.TestCase):
         asset["finance"]["observed"]=OPEN.isoformat()
         self.assertRaises(ValueError,decide)
 
+    def test_inverse_msfe_weights_are_per_stock_and_cumulative(self):
+        series = {k:[dict(open=100)]*4 for k in ("AAPL", "JPM")}
+        scores = {k:dict(mean=10, score=20, ensemble=15) for k in series}
+        pending, losses = {}, {}
+        model._msfe_scores(series, 0, scores, pending, losses)
+        swapped = dict(scores, JPM=dict(mean=20, score=10, ensemble=15))
+        model._msfe_scores(series, 1, swapped, pending, losses)
+        result, weights = model._msfe_scores(series, 2, scores, pending, losses)
+        self.assertEqual(weights, {"AAPL":.2, "JPM":.2})
+        self.assertEqual(result["AAPL"]["score"], 12)
+        _, weights = model._msfe_scores(series, 3, scores, pending, losses)
+        self.assertEqual(weights, {"AAPL":.2, "JPM":.5})
+        self.assertEqual(scores["AAPL"]["score"], 20)
+
+    def test_inverse_msfe_waits_for_second_open_and_keeps_risk_exit(self):
+        data = deepcopy(self.raw)
+        rows = data["AAPL"]
+        first = model.LENGTH - model.DAYS - 1
+        for row in rows:
+            row.update(open=100, close=100, low=99, high=101)
+
+        def forecast(series, t, cache):
+            active = first+59 <= t <= first+62
+            return {k:dict(score=30 if active and k=="AAPL" else 0, mean=0, shrink=0,
+                           ensemble=15 if active and k=="AAPL" else 0,
+                           sector=ISSUERS[k][1], vol=5 if t==first+62 else 1) for k in POOL}
+
+        with patch.object(model, "signals", forecast):
+            report = model.replay_inverse_msfe(data, DAY)
+            rows.append(dict(date=NEXT, open=999))
+            self.assertEqual(report, model.replay_inverse_msfe(data, DAY))
+            rows[first+61]["open"] = 100.30
+            changed = model.replay_inverse_msfe(data, DAY)
+
+        key = "us-inverse-msfe-v1"
+        self.assertEqual(report["version"], key)
+        self.assertEqual(set(report["metrics"]), {"ridge", "ensemble", key})
+        self.assertNotIn(key, model.HISTORY | model.LIVE)
+        self.assertEqual(report["first_signal_day"], rows[first]["date"])
+        self.assertEqual(report["last_signal_day"], rows[-3]["date"])
+        self.assertEqual(report["end"], DAY)
+        base = report["metrics"][key]
+        other = changed["metrics"][key]
+        self.assertEqual(base["weights"][:61], other["weights"][:61])
+        self.assertEqual(base["weights"][60]["ridge"]["AAPL"], .5)
+        self.assertEqual(base["weights"][61]["ridge"]["AAPL"], 0)
+        self.assertAlmostEqual(other["weights"][61]["ridge"]["AAPL"], 1)
+        self.assertEqual(other["weights"][61]["signal_day"], rows[first+61]["date"])
+        # 第60次开盘买200股，第61次减一股。误差改变最早影响第62次开盘。
+        self.assertEqual(base["activity_windows"][0]["buy_fees_usd"], 10)
+        self.assertEqual(base["activity_windows"][1]["sell_fees_usd"], 10)
+        self.assertEqual(report["curve"][61][key], -.02)
+        self.assertEqual(changed["curve"][61][key], changed["curve"][60][key])
+        self.assertLess(changed["curve"][62][key], changed["curve"][61][key])
+        self.assertEqual(other["position_costs"]["exit"]["amount_usd"], 19900)
+
     def test_high_volume_rank_boundary_and_cutoff(self):
         rows = [dict(volume=v) for v in [999] + list(range(1, 50)) + [45.5, 999]]
         self.assertRaises(ValueError, model._high_volume, rows, 48)
