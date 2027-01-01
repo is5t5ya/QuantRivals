@@ -46,6 +46,11 @@ def panel(series, day):
     return {k:closed_rows(k, series.get(k, ()), dates) for k in SYMBOLS}
 
 
+def _signed_volume(rows, t):
+    return sum(b["volume"]*((b["close"] > a["close"])-(b["close"] < a["close"]))
+               for a,b in zip(rows[t-20:t], rows[t-19:t+1]))
+
+
 def signals(series, t, cache):
     """价格特征最晚到 t，最后一个训练标签使用 t−1 和 t 两次开盘。"""
     if t < MIN_BARS - 1:
@@ -60,8 +65,7 @@ def signals(series, t, cache):
                 x[i] = planner.features(rows[:i+1], i)
         ys = [rows[i+2]["open"]/rows[i+1]["open"]-1 for i in range(start, t-1)]
         model = planner.fit([x[i] for i in range(start, t-1)], ys, x[t])
-        flow = sum(b["volume"]*((b["close"] > a["close"])-(b["close"] < a["close"]))
-                   for a,b in zip(rows[t-20:t], rows[t-19:t+1]))
+        flow = _signed_volume(rows, t)
         strongest = sorted(range(len(model.contributions)), key=lambda i: -abs(model.contributions[i]))[:2]
         result[k] = dict(code=k, name=SYMBOLS[k], sector=ISSUERS[k][1], price=rows[t]["close"],
                          score=model.predict_bp(), mean=model.intercept*10000,
@@ -421,6 +425,28 @@ def replay_volume_entry(series, day):
     return result
 
 
+TREND_OR_VERSION = "us-trend-or-v1"
+
+
+def _trend_or(rows, t):
+    return rows[t]["close"] / rows[t-20]["close"] - 1 > 0 or _signed_volume(rows, t) > 0
+
+
+def replay_trend_or(series, day):
+    """Wang、Rachev 和 Fabozzi（2026）《The Logic of Factor Portfolios:
+    Boolean Rules, Interactions, and Trading Costs》表 OA.1。
+    仅离线对照同一对量价条件的并集与交集，按实际成交核算换手。
+    """
+    data = panel(series, day)
+    if any(not math.isfinite(row["volume"]) for k in POOL for row in data[k]):
+        raise ValueError("趋势对照需要有限成交量")
+    result = _replay(data, ("ridge", "trend", TREND_OR_VERSION))
+    result["version"] = TREND_OR_VERSION
+    result["first_signal_day"] = data["SPY"][-DAYS-1]["date"]
+    result["last_signal_day"] = data["SPY"][-2]["date"]
+    return result
+
+
 def replay(series):
     """连续 240 次开盘。历史没有当时已知的财报、新闻与利率快照，禁止模拟多空评议。"""
     return _replay(series, HISTORY)
@@ -447,7 +473,11 @@ def _replay(series, methods):
         prices = {k:b["close"] for k,b in bars.items()}
         point = {"day": day}
         for m, book in books.items():
-            if m == MSFE_VERSION:
+            if m == TREND_OR_VERSION:
+                # 在行业与持股名额分配前替换趋势条件，保留原对照分数。
+                union = {k:dict(s, trend=_trend_or(series[k], t)) for k,s in scores.items()}
+                target, _ = allocate("trend", union, book, last)
+            elif m == MSFE_VERSION:
                 combined, weights = _msfe_scores(series, t, scores, pending, losses)
                 weight_history.append(dict(signal_day=series["SPY"][t]["date"], ridge=weights))
                 target, _ = allocate("ridge", combined, book, last)

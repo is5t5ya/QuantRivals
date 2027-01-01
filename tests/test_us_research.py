@@ -134,6 +134,60 @@ class ResearchTests(unittest.TestCase):
         self.assertLess(changed["curve"][62][key], changed["curve"][61][key])
         self.assertEqual(other["position_costs"]["exit"]["amount_usd"], 19900)
 
+    def test_trend_or_uses_twenty_changes_through_signal_close(self):
+        rows = [dict(close=100, volume=100) for _ in range(23)]
+        rows[0]["close"] = 90
+        rows[22]["close"] = 120
+        self.assertFalse(model._trend_or(rows, 21))
+        rows[20].update(close=102, volume=50)
+        rows[21]["close"] = 101
+        self.assertTrue(model._trend_or(rows, 21))  # 只有动量为正
+        rows[21]["close"] = 100
+        rows[20]["volume"] = 101
+        self.assertTrue(model._trend_or(rows, 21))  # 只有量差为正
+        rows[20]["volume"] = 100
+        self.assertFalse(model._trend_or(rows, 21))
+
+    def test_trend_or_cross_window_fees_risk_and_cutoff(self):
+        data = deepcopy(self.raw)
+        rows = data["AAPL"]
+        first = len(rows) - model.DAYS - 1
+        for row in rows:
+            row.update(open=100, close=100, low=99, high=101, volume=100)
+        rows[first+58].update(close=101, volume=300)
+        rows[first+60]["close"] = 99
+
+        def forecast(series, t, cache):
+            return {k:dict(score=20 if k=="AAPL" and first+59 <= t <= first+61 else 10,
+                           mean=0, shrink=0, trend=False, sector=ISSUERS[k][1],
+                           vol=4.01 if t==first+61 else 4) for k in POOL}
+
+        key = model.TREND_OR_VERSION
+        self.assertNotIn(key, model.LIVE)
+        self.assertNotIn(key, model.HISTORY)
+        with patch.object(model, "signals", forecast):
+            report = model.replay_trend_or(data, DAY)
+            rows.append(dict(date=NEXT, close=1, volume=999))
+            self.assertEqual(report, model.replay_trend_or(data, DAY))
+            rows[first+60]["volume"] = 200
+            changed = model.replay_trend_or(data, DAY)
+        self.assertEqual(report["version"], key)
+        self.assertEqual(report["first_signal_day"], rows[first]["date"])
+        self.assertEqual(report["last_signal_day"], rows[-3]["date"])
+        self.assertEqual(report["end"], DAY)
+        self.assertEqual(set(report["metrics"]), {"ridge", "trend", key})
+        self.assertEqual(report["metrics"]["trend"]["activity_windows"][0]["buy_usd"], 0)
+        self.assertEqual(report["metrics"]["ridge"], changed["metrics"]["ridge"])
+        # 第 60 次开盘买 200 股。当天收盘量差归零只会提前下一段的退出。
+        windows = report["metrics"][key]["activity_windows"]
+        self.assertEqual(windows[0], changed["metrics"][key]["activity_windows"][0])
+        self.assertEqual((windows[0]["buy_usd"], windows[0]["buy_fees_usd"]), (20000, 10))
+        # 原情景按 99 美元收盘重算预算，次日增持一股，波动超限后卖出 201 股。
+        self.assertEqual((windows[1]["buy_usd"], windows[1]["buy_fees_usd"]), (100, .05))
+        self.assertEqual((windows[1]["sell_usd"], windows[1]["sell_fees_usd"]), (20100, 10.05))
+        self.assertEqual([p[key] for p in report["curve"][59:62]], [-.21, -.01005, -.0201])
+        self.assertEqual(changed["curve"][60][key], -.02)
+
     def test_high_volume_rank_boundary_and_cutoff(self):
         rows = [dict(volume=v) for v in [999] + list(range(1, 50)) + [45.5, 999]]
         self.assertRaises(ValueError, model._high_volume, rows, 48)
