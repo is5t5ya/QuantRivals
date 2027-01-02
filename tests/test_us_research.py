@@ -33,6 +33,56 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(model.signals(changed,t,{}),scores)
         self.assertRaises(ValueError,model.signals,self.raw,180,{})
 
+    def test_prefix_audit_checks_real_signals_and_detects_future_access(self):
+        report = model.replay_prefix_audit(self.raw, DAY)
+        self.assertEqual(report["version"], model.PREFIX_AUDIT_VERSION)
+        self.assertEqual(report["first_signal_day"], self.raw["SPY"][-241]["date"])
+        self.assertEqual(report["last_signal_day"], self.raw["SPY"][-2]["date"])
+        self.assertEqual(report["days"], 240)
+        self.assertEqual(set(report["metrics"]), {"ridge", "buffer"})
+        original = model.signals
+
+        def leaking(series, t, cache):
+            scores = original(series, t, cache)
+            if t+1 < len(series["AAPL"]):
+                scores["AAPL"]["score"] += series["AAPL"][t+1]["close"]
+            return scores
+
+        with patch.object(model, "signals", leaking):
+            with self.assertRaisesRegex(ValueError, report["first_signal_day"] + " 截断重算信号"):
+                model.replay_prefix_audit(self.raw, DAY)
+
+    def test_prefix_audit_cross_window_buffer_fees_risk_and_order_mismatch(self):
+        data = deepcopy(self.raw)
+        rows = data["AAPL"]
+        for row in rows:
+            row.update(open=100, close=100, low=99, high=101)
+        first = len(rows) - model.DAYS - 1
+
+        def forecast(series, t, cache):
+            score = {59:20, 60:5, 61:20}.get(t-first, 0)
+            return {k:dict(score=score if k=="AAPL" else 0, mean=0, shrink=0,
+                           sector=ISSUERS[k][1], vol=5 if t==first+61 else 2) for k in POOL}
+
+        with patch.object(model, "signals", forecast):
+            report = model.replay_prefix_audit(data, DAY)
+            rows.append(dict(date=NEXT, open=999))
+            self.assertEqual(report, model.replay_prefix_audit(data, DAY))
+            rows[first+61]["open"] = 101
+            changed = model.replay_prefix_audit(data, DAY)
+            with patch.object(ledger, "orders", side_effect=[[], [], [dict(code="AAPL", side="buy", qty=1)]]):
+                with self.assertRaisesRegex(ValueError, rows[first]["date"] + " ridge 截断重算委托"):
+                    model.replay_prefix_audit(data, DAY)
+        for method in ("ridge", "buffer"):
+            activity = report["metrics"][method]["activity_windows"]
+            self.assertEqual(activity[0], changed["metrics"][method]["activity_windows"][0])
+            self.assertEqual((activity[0]["buy_fees_usd"], activity[1]["sell_fees_usd"]), (10, 10))
+        # 首笔费用使缓冲预算只够 199 股，第 61 次开盘卖一股，波动超限后再清仓。
+        self.assertEqual([p["ridge"] for p in report["curve"][59:62]], [-.01, -.02, -.02])
+        self.assertEqual([p["buffer"] for p in report["curve"][59:62]], [-.01, -.01005, -.02])
+        self.assertEqual(changed["curve"][60]["ridge"], .1799)
+        self.assertEqual(changed["curve"][60]["buffer"], -.00905)
+
     def test_panel_enforces_dates_volume_split_and_drop_intraday(self):
         out=model.panel({k:v+[dict(date=NEXT)] for k,v in self.raw.items()},DAY)
         self.assertEqual(out,self.raw)

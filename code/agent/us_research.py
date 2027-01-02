@@ -452,7 +452,22 @@ def replay(series):
     return _replay(series, HISTORY)
 
 
-def _replay(series, methods):
+PREFIX_AUDIT_VERSION = "us-prefix-audit-v1"
+
+
+def replay_prefix_audit(series, day):
+    """参考 Zhang 等（2026）《When Alpha Disappears: A One-Switch Benchmark
+    for Decision-Time Leakage in Financial Backtests》的配对检验思路。
+    只改变信号函数可见的日线范围，首个不一致日停止，不执行可疑订单。
+    """
+    data = panel(series, day)
+    report = _replay(data, ("ridge", "buffer"), audit_prefix=True)
+    report.update(version=PREFIX_AUDIT_VERSION, first_signal_day=data["SPY"][-DAYS-1]["date"],
+                  last_signal_day=data["SPY"][-2]["date"])
+    return report
+
+
+def _replay(series, methods, *, audit_prefix=False):
     n = len(series["SPY"])
     first = n-DAYS-1
     books = {m:cash.new() for m in methods}
@@ -462,11 +477,22 @@ def _replay(series, methods):
     pnl = {m:[] for m in books}
     closes = {m:[] for m in books}
     cache, curve = {}, []
+    prefix_cache = {}
     pending, losses, weight_history = {}, {}, []
     error_windows = [[] for _ in range(0, DAYS, 60)]
     for t in range(first, n-1):
         scores = signals(series, t, cache)
         last = {k:v[t]["close"] for k,v in series.items()}
+        if audit_prefix:
+            prefix = {k:rows[:t+1] for k,rows in series.items()}
+            checked = signals(prefix, t, prefix_cache)
+            signal_day = prefix["SPY"][-1]["date"]
+            if scores != checked:
+                raise ValueError(f"{signal_day} 截断重算信号不一致")
+            expected = {}
+            for m, book in books.items():
+                quantities, _ = allocate(m, checked, book, last)
+                expected[m] = cash.orders(book, quantities)
         bars = {k:v[t+1] for k,v in series.items()}
         day = bars["SPY"]["date"]
         opens = {k:b["open"] for k,b in bars.items()}
@@ -497,7 +523,10 @@ def _replay(series, methods):
             equity = cash.balance(book, opens)
             overnight = equity - book["close"]
             before = set(book["positions"])
-            fills = cash.execute(book, day, cash.orders(book, target), bars)
+            orders = cash.orders(book, target)
+            if audit_prefix and orders != expected[m]:
+                raise ValueError(f"{signal_day} {m} 截断重算委托不一致")
+            fills = cash.execute(book, day, orders, bars)
             transitions[m].append((before, set(book["positions"]), fills))
             after_open = cash.balance(book, opens)
             activity[m].append((day, equity, fills))
